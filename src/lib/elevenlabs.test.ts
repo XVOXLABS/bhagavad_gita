@@ -97,7 +97,7 @@ test('deleteHistoryItem and deleteTranscription make DELETE requests with auth h
   assert.equal(calls[1].key, 'sk_testkey123');
 });
 
-test('transcribe triggers auto-deletion when transcription_id is present', async () => {
+test('transcribe keeps transcript on ElevenLabs without auto-deleting', async () => {
   let deletedId = '';
   const fake = (async (url: string, init: RequestInit) => {
     if (init.method === 'DELETE') {
@@ -109,8 +109,7 @@ test('transcribe triggers auto-deletion when transcription_id is present', async
 
   const res = await transcribe(new Blob([new Uint8Array(5)]), undefined, config, fake);
   assert.equal(res.text, 'Devotee speaks');
-  // Wait a tick for background async delete
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(deletedId, 'transcript_xyz789');
+  assert.equal(deletedId, '');
 });
 

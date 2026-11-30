@@ -83,18 +83,6 @@ export async function streamSpeech(
     },
   );
   if (!response.ok || !response.body) throw await failure(response);
-
-  const historyItemId = response.headers.get('history-item-id') || response.headers.get('history_item_id');
-  if (historyItemId) {
-    // Zero-retention: delete the history item from ElevenLabs as soon as generation completes
-    const transform = new TransformStream<Uint8Array, Uint8Array>({
-      flush() {
-        void deleteHistoryItem(historyItemId, config, fetcher).catch(() => undefined);
-      },
-    });
-    return response.body.pipeThrough(transform);
-  }
-
   return response.body;
 }
 
@@ -162,12 +150,7 @@ export async function transcribe(
     signal: AbortSignal.timeout(45_000),
   });
   if (!response.ok) throw await failure(response);
-  const data = (await response.json()) as { text?: unknown; language_code?: unknown; transcription_id?: unknown };
-  const transcriptionId = typeof data.transcription_id === 'string' ? data.transcription_id : null;
-  if (transcriptionId) {
-    // Zero-retention: delete transcript from ElevenLabs immediately
-    void deleteTranscription(transcriptionId, config, fetcher).catch(() => undefined);
-  }
+  const data = (await response.json()) as { text?: unknown; language_code?: unknown };
   return {
     text: typeof data.text === 'string' ? data.text.replace(/\s+/g, ' ').trim() : '',
     language: typeof data.language_code === 'string' ? data.language_code : null,
