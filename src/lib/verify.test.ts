@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { lookup } from './corpus';
-import { detectFastIntent } from './pipeline';
+import { detectFastIntent } from './intent-router';
 import {
   citesOnlyPrior,
   evaluateSelection,
@@ -154,6 +154,9 @@ test('reply language comes from the model, else the script, else the earlier con
   assert.equal(parseSituation('garbage', 'நீ தமிழ்ல பேசு').replyLanguage, 'ta');
   assert.equal(parseSituation('garbage', 'ok tell me more', 'hi').replyLanguage, 'hi');
   assert.equal(parseSituation(JSON.stringify({ replyLanguage: 'xx' }), 'hello').replyLanguage, 'en');
+  assert.equal(parseSituation(JSON.stringify({ replyLanguage: 'en' }), 'எனக்கு உதவி வேணும்').replyLanguage, 'ta');
+  assert.equal(parseSituation(JSON.stringify({ replyLanguage: 'en' }), 'मुझे चिंता हो रही है').replyLanguage, 'hi');
+  assert.equal(parseSituation(JSON.stringify({ replyLanguage: 'en' }), 'enakku help venum').replyLanguage, 'en');
 });
 
 test('Devanagari is fine in a Hindi reply but quoted Sanskrit is not', () => {
@@ -170,6 +173,8 @@ test('a conversational reply is parsed or rejected', () => {
   assert.equal(parseConversation(JSON.stringify({ reply: ' Hello, friend. ' })), 'Hello, friend.');
   assert.equal(parseConversation('{"reply": ""}'), null);
   assert.equal(parseConversation('not json'), null);
+  assert.equal(parseConversation('```json\n{"reply":"Vanakkam"}\n```'), 'Vanakkam');
+  assert.equal(parseConversation('Here is the JSON:\n{"reply":"Namaste"}'), 'Namaste');
 });
 
 test('stripEchoedInput removes parroted user text and prevents echoing', () => {
@@ -217,4 +222,9 @@ test('detectFastIntent handles Tamil acknowledgments and names with correct lang
   assert.ok(ackEn);
   assert.equal(ackEn.intent, 'acknowledgment');
   assert.equal(ackEn.replyLanguage, 'en');
+
+  assert.equal(detectFastIntent('hi', 'en')?.intent, 'greeting');
+  assert.equal(detectFastIntent('hi I lost my father', 'en'), null);
+  assert.equal(detectFastIntent('ok I will leave my job', 'en'), null);
+  assert.equal(detectFastIntent('thanks but I am still scared', 'en'), null);
 });

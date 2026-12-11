@@ -9,6 +9,7 @@ import {
   transcribe,
   deleteHistoryItem,
   deleteTranscription,
+  createRealtimeScribeToken,
 } from './elevenlabs';
 
 const config = elevenConfig({ ELEVENLABS_API_KEY: 'sk_testkey123', ELEVENLABS_VOICE_ID: 'voice42' });
@@ -111,5 +112,18 @@ test('transcribe keeps transcript on ElevenLabs without auto-deleting', async ()
   assert.equal(res.text, 'Devotee speaks');
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(deletedId, '');
+});
+
+test('createRealtimeScribeToken requests single-use realtime_scribe token', async () => {
+  let seen: { url: string; init: RequestInit } | null = null;
+  const fake = (async (url: string, init: RequestInit) => {
+    seen = { url, init };
+    return Response.json({ token: 'sutkn_abc' });
+  }) as unknown as typeof fetch;
+  const token = await createRealtimeScribeToken({ maxSessionDurationSeconds: 120 }, config, fake);
+  assert.equal(token, 'sutkn_abc');
+  assert.ok(seen);
+  assert.match((seen as { url: string }).url, /single-use-token\/realtime_scribe/);
+  assert.equal((seen as { init: RequestInit }).init.method, 'POST');
 });
 

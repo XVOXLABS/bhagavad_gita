@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { defaultProfile, personaInstructions } from './profile';
+import { compactPersonaNote, defaultProfile, personaInstructions } from './profile';
 
 test('personaInstructions formats instructions for Sakha with name', () => {
   const instructions = personaInstructions({
@@ -46,4 +46,15 @@ test('defaultProfile provides safe defaults', () => {
   assert.equal(def.persona, 'sakha');
   assert.equal(def.preferredName, '');
   assert.equal(def.language, 'en');
+});
+
+test('compactPersonaNote omits the default Sakha paragraph', () => {
+  const note = compactPersonaNote({
+    preferredName: 'Mani',
+    persona: 'sakha',
+    lifeContext: 'seeking clarity on career decisions',
+  });
+  assert.ok(note.includes('Name: Mani.'));
+  assert.ok(note.includes('Life: seeking clarity on career decisions'));
+  assert.equal(note.includes('Dearest Friend and Constant Companion'), false);
 });

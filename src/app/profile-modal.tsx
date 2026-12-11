@@ -30,6 +30,8 @@ import { useAmbientSound } from '@/lib/ambient-sound';
 import { readPref, writePref } from './use-speech';
 
 const MIC_LANG_KEY = 'gita.micLang';
+const CAPTION_PREF_KEY = 'gita.captions';
+const CAPTION_PREF_EVENT = 'gita-captions';
 const MIC_LANGS = [
   { code: 'en-IN', label: 'English (India)' },
   { code: 'hi-IN', label: 'Hindi (हिंदी)' },
@@ -76,6 +78,7 @@ export function ProfileModal({
   const [profile, setProfile] = useState<DevoteeProfile>(defaultProfile);
   const [profileDraft, setProfileDraft] = useState<DevoteeProfile>(defaultProfile);
   const [micLang, setMicLang] = useState('en-IN');
+  const [captionsPref, setCaptionsPref] = useState(true);
   const [authEmail, setAuthEmail] = useState('');
   const [authPending, setAuthPending] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
@@ -104,6 +107,9 @@ export function ProfileModal({
     if (savedLang && MIC_LANGS.some((item) => item.code === savedLang)) {
       setMicLang(savedLang);
     }
+    setCaptionsPref(readPref(CAPTION_PREF_KEY) !== '0');
+    const onCaptionPref = () => setCaptionsPref(readPref(CAPTION_PREF_KEY) !== '0');
+    window.addEventListener(CAPTION_PREF_EVENT, onCaptionPref);
 
     void getCurrentUser().then((u) => {
       setUser(u);
@@ -125,6 +131,7 @@ export function ProfileModal({
     return () => {
       sub?.data.subscription.unsubscribe();
       window.removeEventListener(PROFILE_EVENT, onProfileChange);
+      window.removeEventListener(CAPTION_PREF_EVENT, onCaptionPref);
     };
   }, []);
 
@@ -338,6 +345,32 @@ export function ProfileModal({
                   value={profileDraft.lifeContext ?? ''}
                   onChange={(e) => setProfileDraft((curr) => ({ ...curr, lifeContext: e.target.value }))}
                 />
+              </div>
+
+              {/* Live Captions */}
+              <div className="personalize-field">
+                <div className="personalize-ambient-row">
+                  <div>
+                    <label htmlFor="captions-toggle" className="personalize-label" style={{ marginBottom: 0 }}>
+                      Live Captions
+                    </label>
+                    <p className="personalize-hint">
+                      Show Krishna’s words on screen while he speaks
+                    </p>
+                  </div>
+                  <input
+                    id="captions-toggle"
+                    type="checkbox"
+                    className="switch"
+                    checked={captionsPref}
+                    onChange={() => {
+                      const next = !captionsPref;
+                      setCaptionsPref(next);
+                      writePref(CAPTION_PREF_KEY, next ? '1' : '0');
+                      window.dispatchEvent(new Event(CAPTION_PREF_EVENT));
+                    }}
+                  />
+                </div>
               </div>
 
               {/* Sacred Ambient Soundscape Setting */}

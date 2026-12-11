@@ -48,10 +48,14 @@ export function memoryId(): string {
 }
 
 /** Formats remembered facts into a natural context prompt for Krishna. */
-export function formatMemoriesForPrompt(memories?: CompanionMemory[] | null): string {
+export function formatMemoriesForPrompt(memories?: CompanionMemory[] | null, compact = false): string {
   if (!memories || memories.length === 0) return '';
-  const active = memories.filter((m) => m && m.active !== false && m.fact?.trim()).slice(0, 10);
+  const active = memories.filter((m) => m && m.active !== false && m.fact?.trim()).slice(0, compact ? 4 : 10);
   if (active.length === 0) return '';
+
+  if (compact) {
+    return `Known: ${active.map((m) => m.fact.trim()).join('; ')}`;
+  }
 
   const lines = active.map((m) => {
     const verseNote = m.associatedVerse ? ` (related to Gita ${m.associatedVerse})` : '';

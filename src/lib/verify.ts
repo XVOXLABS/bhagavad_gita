@@ -43,13 +43,17 @@ export type Reply = {
   step: string;
 };
 
-function parseJsonObject(raw: string): Record<string, unknown> | null {
+/** Pulls a JSON object out of a model reply, including markdown fences or a short preamble. */
+export function parseModelJson(raw: string): Record<string, unknown> | null {
   const trimmed = raw
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/, '');
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  const candidate = start >= 0 && end > start ? trimmed.slice(start, end + 1) : trimmed;
   try {
-    const data: unknown = JSON.parse(trimmed);
+    const data: unknown = JSON.parse(candidate);
     return data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : null;
   } catch {
     return null;
@@ -103,8 +107,20 @@ export function fallbackSituation(message: string, previousLanguage?: string): S
   };
 }
 
+/**
+ * Tamil or Hindi script wins over a model that labeled the reply English.
+ * Romanized text stays with the model, then the earlier conversation, then English.
+ */
+export function replyLanguageFor(modelLanguage: unknown, message: string, previousLanguage?: string): string {
+  const script = detectLanguage(message);
+  const model = isLanguage(modelLanguage) ? modelLanguage : '';
+  if (script !== 'en' && (!model || model === 'en')) return script;
+  if (model) return model;
+  return script !== 'en' ? script : previousLanguage ?? 'en';
+}
+
 export function parseSituation(raw: string, message: string, previousLanguage?: string): Situation {
-  const data = parseJsonObject(raw);
+  const data = parseModelJson(raw);
   if (!data) return fallbackSituation(message, previousLanguage);
   const emotions = Array.isArray(data.emotions) ? data.emotions.map((item) => text(item, 40)).filter(Boolean).slice(0, 3) : [];
   const themes = [...new Set(Array.isArray(data.themes) ? data.themes.filter(isThemeId) : [])]
@@ -115,7 +131,7 @@ export function parseSituation(raw: string, message: string, previousLanguage?: 
   const verse = needsVerse(intent);
   return {
     intent,
-    replyLanguage: isLanguage(data.replyLanguage) ? data.replyLanguage : fallbackSituation(message, previousLanguage).replyLanguage,
+    replyLanguage: replyLanguageFor(data.replyLanguage, message, previousLanguage),
     emotions,
     situation: text(data.situation, 300) || (verse ? message.slice(0, 300) : ''),
     need: text(data.need, 200),
@@ -126,13 +142,13 @@ export function parseSituation(raw: string, message: string, previousLanguage?: 
 }
 
 export function parseConversation(raw: string): string | null {
-  const data = parseJsonObject(raw);
+  const data = parseModelJson(raw);
   const reply = data ? text(data.reply, 700) : '';
   return reply || null;
 }
 
 export function parseSelection(raw: string): Selection | null {
-  const data = parseJsonObject(raw);
+  const data = parseModelJson(raw);
   if (!data) return null;
   const citations: Selection['citations'] = [];
   if (Array.isArray(data.citations)) {
@@ -175,7 +191,7 @@ export function evaluateSelection(selection: Selection, shortlistRefs: string[])
 }
 
 export function parseReply(raw: string): Reply | null {
-  const data = parseJsonObject(raw);
+  const data = parseModelJson(raw);
   if (!data) return null;
   const reply = {
     acknowledge: text(data.acknowledge),

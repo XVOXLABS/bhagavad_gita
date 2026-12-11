@@ -2342,6 +2342,12 @@ a.brand {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  object-position: center;
+}
+
+.krishna-face-large .krishna-face-portrait,
+.krishna-face-small .krishna-face-portrait {
+  object-position: center 12%;
 }
 
 .krishna-face-stage {
@@ -2561,16 +2567,43 @@ a.brand {
   background: #060a1c;
 }
 
+.krishna-face-portrait-picture {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .krishna-face-fullscreen .krishna-face-portrait {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: center 15%;
+  object-position: center center;
   z-index: 1;
   animation: divineBreathing 12s ease-in-out infinite alternate;
   transition: filter 800ms ease, transform 800ms ease;
+}
+
+@media (max-width: 768px) {
+  .krishna-face-fullscreen .krishna-face-portrait,
+  .krishna-face-fullscreen .krishna-face-video,
+  .krishna-face-fullscreen .krishna-face-stage video,
+  .krishna-face-fullscreen video {
+    object-position: center center;
+  }
+}
+
+@media (min-width: 769px) {
+  .krishna-face-fullscreen .krishna-face-portrait,
+  .krishna-face-fullscreen .krishna-face-video,
+  .krishna-face-fullscreen .krishna-face-stage video,
+  .krishna-face-fullscreen video {
+    object-position: center center;
+  }
 }
 
 .krishna-face-fullscreen[data-state='connecting'] .krishna-face-portrait {
@@ -2611,7 +2644,7 @@ a.brand {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: center 15%;
+  object-position: center center;
 }
 
 /* Sacred Floating Loading Pill */
@@ -2903,67 +2936,113 @@ body:has(.sanctuary-modal-backdrop) .mobile-bottom-nav,
   box-shadow: 0 0 6px rgba(79, 193, 187, 0.8);
 }
 
-/* Sacred Welcome Start Button (One-Tap Audio & Companion Unlock) */
+/* Sacred Welcome Start Button — navy glass, gold ring, lotus above title */
+.sanctuary-stage-fullscreen:has(.sanctuary-welcome-start-btn) .sanctuary-dialog-area {
+  margin-top: auto;
+  margin-bottom: 12px;
+}
+
 .sanctuary-welcome-start-btn {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 10px 24px;
-  margin-bottom: var(--space-3);
-  border-radius: var(--radius-full);
-  background: rgba(8, 14, 38, 0.85);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid var(--gold-400);
-  color: var(--gold-200);
+  gap: 5px;
+  padding: 12px 36px 11px;
+  border-radius: 999px;
+  background: rgba(10, 16, 40, 0.58);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(226, 183, 92, 0.55);
   cursor: pointer;
-  box-shadow:
-    0 8px 32px rgba(0, 0, 0, 0.7),
-    0 0 24px rgba(226, 183, 92, 0.35);
-  animation: welcomePulse 2.8s ease-in-out infinite alternate;
-  transition: all var(--duration-fast) var(--ease-out);
+  box-shadow: 0 8px 24px rgba(6, 10, 28, 0.28);
+  transition: transform var(--duration-fast) var(--ease-out),
+    box-shadow var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out);
 }
 
 .sanctuary-welcome-start-btn:hover {
-  background: rgba(27, 40, 87, 0.95);
-  border-color: var(--gold-300);
-  color: #fff;
-  transform: translateY(-2px) scale(1.03);
-  box-shadow:
-    0 12px 40px rgba(0, 0, 0, 0.8),
-    0 0 36px rgba(226, 183, 92, 0.55);
+  background: rgba(14, 22, 52, 0.7);
+  border-color: rgba(226, 183, 92, 0.75);
+  box-shadow: 0 10px 28px rgba(6, 10, 28, 0.35);
+  transform: translateY(-1px);
 }
 
 .welcome-lotus {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 12px;
   color: var(--gold-400);
+}
+
+.welcome-lotus g {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.2;
 }
 
 .welcome-main-text {
   font-family: var(--font-family-display);
-  font-size: var(--size-15);
-  font-weight: 600;
+  font-size: 1.2rem;
+  font-weight: 500;
   letter-spacing: 0.02em;
+  color: var(--gold-200);
+  line-height: 1.15;
+}
+
+.welcome-subrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.welcome-mic {
+  width: 11px;
+  height: 11px;
+  color: var(--mist-400);
 }
 
 .welcome-subtext {
-  font-size: var(--size-11);
-  color: rgba(226, 183, 92, 0.75);
-  letter-spacing: 0.04em;
+  font-family: var(--font-family-ui);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--mist-400);
+  letter-spacing: 0.16em;
   text-transform: uppercase;
 }
 
-@keyframes welcomePulse {
-  0% {
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.7), 0 0 16px rgba(226, 183, 92, 0.25);
-    border-color: rgba(226, 183, 92, 0.45);
+.welcome-waves {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 10px;
+}
+
+.welcome-waves span {
+  display: block;
+  width: 2px;
+  border-radius: 999px;
+  background: var(--mist-400);
+}
+
+.welcome-waves span:nth-child(1) { height: 4px; }
+.welcome-waves span:nth-child(2) { height: 10px; }
+.welcome-waves span:nth-child(3) { height: 6px; }
+.welcome-waves span:nth-child(4) { height: 8px; }
+
+@media (max-width: 640px) {
+  .sanctuary-stage-fullscreen:has(.sanctuary-welcome-start-btn) .sanctuary-dialog-area {
+    margin-bottom: 8px;
   }
-  100% {
-    box-shadow: 0 8px 36px rgba(0, 0, 0, 0.75), 0 0 32px rgba(226, 183, 92, 0.5);
-    border-color: var(--gold-400);
+
+  .sanctuary-welcome-start-btn {
+    padding: 11px 28px 10px;
+    gap: 4px;
+  }
+
+  .welcome-main-text {
+    font-size: 1.08rem;
   }
 }
 
@@ -3063,13 +3142,6 @@ body:has(.sanctuary-modal-backdrop) .mobile-bottom-nav,
   word-break: break-word;
   white-space: normal;
   transition: opacity var(--duration-fast) var(--ease-out);
-}
-
-.sanctuary-caption-invitation {
-  color: var(--gold-200);
-  font-style: italic;
-  font-size: clamp(1.05rem, 2.2vw, 1.35rem);
-  opacity: 0.9;
 }
 
 .streaming-cursor {
@@ -3233,6 +3305,58 @@ body:has(.sanctuary-modal-backdrop) .mobile-bottom-nav,
   box-shadow: 0 0 20px rgba(224, 82, 82, 0.7) !important;
 }
 
+.bar-end-call-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 1px;
+  border-radius: var(--radius-full);
+  border: 1px solid rgba(255, 82, 82, 0.65);
+  background: linear-gradient(145deg, #e74c3c, #c0392b);
+  color: #fff;
+  cursor: pointer;
+  box-shadow: 0 4px 18px rgba(231, 76, 60, 0.45);
+  transition: all var(--duration-fast) var(--ease-out);
+}
+
+.bar-end-call-btn:hover {
+  background: linear-gradient(145deg, #ff5f4f, #d63031);
+  border-color: #ff7675;
+  box-shadow: 0 6px 22px rgba(255, 95, 79, 0.55);
+  transform: translateY(-1px);
+}
+
+.bar-end-call-btn .bar-icon {
+  width: 20px;
+  height: 20px;
+  transform: rotate(135deg);
+}
+
+.bar-end-call-label {
+  display: none;
+}
+
+@media (min-width: 640px) {
+  .bar-end-call-btn {
+    width: auto;
+    height: 40px;
+    padding: 0 14px;
+  }
+
+  .bar-end-call-label {
+    display: inline;
+    font-family: var(--font-family-ui);
+    font-size: var(--size-13);
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0.02em;
+  }
+}
+
 /* Auto-expanding Input text area */
 .bar-input,
 .bar-textarea {
@@ -3264,6 +3388,10 @@ body:has(.sanctuary-modal-backdrop) .mobile-bottom-nav,
 .bar-textarea::placeholder {
   color: rgba(195, 200, 226, 0.65);
   font-size: var(--size-14);
+}
+
+.bar-textarea-live {
+  color: var(--gold-100);
 }
 
 /* Send button on the Right */
@@ -5600,6 +5728,8 @@ body:has(.sanctuary-modal-backdrop) .mobile-bottom-nav,
   z-index: 25;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: var(--space-3);
   pointer-events: auto;
 }
@@ -5608,6 +5738,7 @@ body:has(.sanctuary-modal-backdrop) .mobile-bottom-nav,
   .sanctuary-top-hud {
     top: calc(var(--topbar-height, 60px) + 10px);
     right: 14px;
+    left: 14px;
   }
 }
 

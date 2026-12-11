@@ -2,19 +2,24 @@
 
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { updateVoiceMediaSession } from '@/lib/ambient-sound';
+import {
+  CONVERSATION_IDLE,
+  nextConversationState,
+  VOICE_WATCHDOGS_MS,
+  type ConversationState,
+} from '@/lib/conversation-machine';
+import { isValidContinuation } from '@/lib/talk-reliability';
+import { thoughtStitchingEnabled } from '@/lib/voice-config';
 import { avatarEngine } from './avatar/anam-engine';
 import {
   chunkSentences,
-  nextTalkState,
   nextVadState,
   pickVoice,
   startVad,
   stitchThoughts,
-  TALK_OFF,
   voiceForLanguage,
   VOICE_PITCH,
   VOICE_RATE,
-  type TalkState,
   type VadState,
 } from '@/lib/speech';
 
@@ -69,6 +74,8 @@ export type PipelinedChunk = {
   chunkIndex: number;
   remoteUrl?: string;
   language?: string;
+  /** Client generation that owns this audio; stale chunks are ignored. */
+  playbackGeneration?: number;
 };
 
 /**
@@ -76,7 +83,14 @@ export type PipelinedChunk = {
  * through one shared <audio>; any failure falls back to the device voice with the same words.
  */
 /** `avatar`: when Krishna's live face is connected, replies are spoken through it (same voice, lips in sync). */
-export function useKrishnaVoice(natural = false, avatar = false) {
+export function useKrishnaVoice(
+  natural = false,
+  avatar = false,
+  hooks?: {
+    onChunkStarted?: (chunkIndex: number) => void;
+    onPlaybackStarted?: (engine: VoiceEngine) => void;
+  },
+) {
   const [supported, setSupported] = useState(false);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [voiceName, setVoiceName] = useState<string | null>(null);
@@ -97,7 +111,15 @@ export function useKrishnaVoice(natural = false, avatar = false) {
   const pipelinedActiveRef = useRef<PipelinedChunk | null>(null);
   const pipelinedFinalizedRef = useRef<boolean>(false);
   const pipelinedOnDoneRef = useRef<(() => void) | undefined>(undefined);
-  const pipelinedNextAudioRef = useRef<HTMLAudioElement | null>(null);
+  const pipelinedNextAudioRef = useRef<{ url: string; element: HTMLAudioElement } | null>(null);
+  const activePlayingAudioRef = useRef<HTMLAudioElement | null>(null);
+  const pipelineRunRef = useRef(0);
+  const chunkWatchdogRef = useRef<number | null>(null);
+  const playbackGenerationRef = useRef(0);
+  const onChunkStartedRef = useRef(hooks?.onChunkStarted);
+  onChunkStartedRef.current = hooks?.onChunkStarted;
+  const onPlaybackStartedRef = useRef(hooks?.onPlaybackStarted);
+  onPlaybackStartedRef.current = hooks?.onPlaybackStarted;
 
   const setSpeakingId = useCallback((id: string | null) => {
     speakingIdRef.current = id;
@@ -131,18 +153,51 @@ export function useKrishnaVoice(natural = false, avatar = false) {
     writePref(VOICE_KEY, name);
   }, []);
 
-  const stop = useCallback(() => {
+  const releaseAudioElement = useCallback((element: HTMLAudioElement) => {
+    element.onended = null;
+    element.onerror = null;
+    element.onplaying = null;
+    element.pause();
+    element.removeAttribute('src');
+    element.load();
+  }, []);
+
+  const clearChunkWatchdog = useCallback(() => {
+    if (chunkWatchdogRef.current !== null) {
+      window.clearTimeout(chunkWatchdogRef.current);
+      chunkWatchdogRef.current = null;
+    }
+  }, []);
+
+  const stopPlayback = useCallback(() => {
     token.current += 1;
+    pipelineRunRef.current += 1;
+    playbackGenerationRef.current += 1;
+    clearChunkWatchdog();
     queue.current = [];
     pipelinedQueueRef.current = [];
     pipelinedActiveRef.current = null;
     pipelinedFinalizedRef.current = false;
     pipelinedOnDoneRef.current = undefined;
+    if (pipelinedNextAudioRef.current) {
+      releaseAudioElement(pipelinedNextAudioRef.current.element);
+      pipelinedNextAudioRef.current = null;
+    }
+    if (activePlayingAudioRef.current && activePlayingAudioRef.current !== audioRef.current) {
+      releaseAudioElement(activePlayingAudioRef.current);
+    }
+    activePlayingAudioRef.current = null;
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-    audioRef.current?.pause();
+    if (audioRef.current) releaseAudioElement(audioRef.current);
     avatarEngine().stop();
     setSpeakingId(null);
-  }, [setSpeakingId]);
+  }, [clearChunkWatchdog, releaseAudioElement, setSpeakingId]);
+
+  const stop = stopPlayback;
+
+  const beginPlaybackGeneration = useCallback((generationId: number) => {
+    playbackGenerationRef.current = generationId;
+  }, []);
 
   /** Call inside a tap handler before speech that will start later (Talk mode, auto-play). */
   const unlock = useCallback(() => {
@@ -169,8 +224,12 @@ export function useKrishnaVoice(natural = false, avatar = false) {
         onDone?.();
         return;
       }
+      let finished = false;
+      let watchdog: number | null = null;
       const finish = () => {
-        if (token.current !== mine) return;
+        if (finished || token.current !== mine) return;
+        finished = true;
+        if (watchdog !== null) window.clearTimeout(watchdog);
         queue.current = [];
         setSpeakingId(null);
         onDone?.();
@@ -189,12 +248,19 @@ export function useKrishnaVoice(natural = false, avatar = false) {
         }
         utterance.rate = VOICE_RATE;
         utterance.pitch = VOICE_PITCH;
+        if (index === 0) {
+          utterance.onstart = () => {
+            if (token.current === mine) onPlaybackStartedRef.current?.('device');
+          };
+        }
         if (index === chunks.length - 1) utterance.onend = finish;
         utterance.onerror = (event) => {
           if (event.error !== 'interrupted' && event.error !== 'canceled') finish();
         };
         return utterance;
       });
+      // Guard against Chrome speechSynthesis stalls where onend never fires.
+      watchdog = window.setTimeout(finish, Math.min(45_000, Math.max(8_000, text.length * 140)));
       setSpeakingId(id);
       for (const utterance of queue.current) synth.speak(utterance);
     },
@@ -211,19 +277,41 @@ export function useKrishnaVoice(natural = false, avatar = false) {
       const settle = () => {
         element.onended = null;
         element.onerror = null;
+        element.onplaying = null;
+        clearChunkWatchdog();
       };
+      let settled = false;
       const fallBack = () => {
-        if (token.current !== mine) return;
+        if (settled || token.current !== mine) return;
+        settled = true;
         settle();
         speakDevice(id, text, onDone, language);
       };
       element.onended = () => {
-        if (token.current !== mine) return;
+        if (settled || token.current !== mine) return;
+        settled = true;
         settle();
         setSpeakingId(null);
         onDone?.();
       };
       element.onerror = fallBack;
+      const playStarted = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      element.onplaying = () => {
+        if (token.current !== mine) return;
+        clearChunkWatchdog();
+        onPlaybackStartedRef.current?.('natural');
+        console.info(
+          JSON.stringify({
+            event: 'tts_playback_started',
+            ms: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - playStarted),
+          }),
+        );
+      };
+      clearChunkWatchdog();
+      chunkWatchdogRef.current = window.setTimeout(fallBack, VOICE_WATCHDOGS_MS.speakingStart);
+      activePlayingAudioRef.current = element;
+      element.muted = false;
+      element.volume = 1;
       element.src = remoteUrl;
       setSpeakingId(id);
       element
@@ -231,9 +319,14 @@ export function useKrishnaVoice(natural = false, avatar = false) {
         .then(() => {
           if (token.current === mine) setLastEngine('natural');
         })
-        .catch(fallBack);
+        .catch((error: unknown) => {
+          const name = error instanceof Error ? error.name : 'Error';
+          const message = error instanceof Error ? error.message : String(error);
+          console.info(JSON.stringify({ event: 'tts_play_rejected', name, message }));
+          fallBack();
+        });
     },
-    [audio, speakDevice],
+    [audio, clearChunkWatchdog, speakDevice],
   );
 
   const speak = useCallback(
@@ -274,11 +367,13 @@ export function useKrishnaVoice(natural = false, avatar = false) {
   );
 
   const playNextChunk = useCallback(() => {
-    const myToken = token.current;
+    const myRun = pipelineRunRef.current;
 
     if (pipelinedQueueRef.current.length === 0) {
       if (pipelinedFinalizedRef.current) {
         pipelinedActiveRef.current = null;
+        activePlayingAudioRef.current = null;
+        clearChunkWatchdog();
         setSpeakingId(null);
         const onDone = pipelinedOnDoneRef.current;
         pipelinedOnDoneRef.current = undefined;
@@ -294,58 +389,116 @@ export function useKrishnaVoice(natural = false, avatar = false) {
     setSpeakingId(chunk.id);
 
     if (chunk.remoteUrl && naturalRef.current) {
-      const element = audio();
-      element.pause();
+      const preloaded = pipelinedNextAudioRef.current;
+      pipelinedNextAudioRef.current = null;
+      let target: HTMLAudioElement;
+      if (preloaded && preloaded.url === chunk.remoteUrl) {
+        target = preloaded.element;
+      } else {
+        if (preloaded) releaseAudioElement(preloaded.element);
+        target = audio();
+        target.pause();
+        target.src = chunk.remoteUrl;
+      }
+      if (activePlayingAudioRef.current && activePlayingAudioRef.current !== target) {
+        activePlayingAudioRef.current.pause();
+      }
+      activePlayingAudioRef.current = target;
       setLastEngine('natural');
 
+      let settled = false;
+      const cleanup = () => {
+        target.onended = null;
+        target.onerror = null;
+        target.onplaying = null;
+        clearChunkWatchdog();
+      };
+
       const onChunkDone = () => {
-        if (token.current !== myToken) return;
-        element.onended = null;
-        element.onerror = null;
+        if (settled || pipelineRunRef.current !== myRun) return;
+        settled = true;
+        cleanup();
         playNextChunk();
       };
 
       const onChunkError = () => {
-        if (token.current !== myToken) return;
-        element.onended = null;
-        element.onerror = null;
-        speakDevice(chunk.id, chunk.text, onChunkDone, chunk.language || 'en');
+        if (settled || pipelineRunRef.current !== myRun) return;
+        settled = true;
+        cleanup();
+        // Speak fallback on device voice without invalidating pipelineRunRef.
+        speakDevice(
+          chunk.id,
+          chunk.text,
+          () => {
+            if (pipelineRunRef.current !== myRun) return;
+            playNextChunk();
+          },
+          chunk.language || 'en',
+        );
       };
 
-      element.onended = onChunkDone;
-      element.onerror = onChunkError;
-      element.src = chunk.remoteUrl;
-      element.play().catch(onChunkError);
+      target.onended = onChunkDone;
+      target.onerror = onChunkError;
+      const playStarted = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      target.onplaying = () => {
+        if (pipelineRunRef.current !== myRun) return;
+        clearChunkWatchdog();
+        onPlaybackStartedRef.current?.('natural');
+        console.info(
+          JSON.stringify({
+            event: 'tts_playback_started',
+            chunkIndex: chunk.chunkIndex,
+            ms: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - playStarted),
+          }),
+        );
+      };
+      clearChunkWatchdog();
+      chunkWatchdogRef.current = window.setTimeout(onChunkError, VOICE_WATCHDOGS_MS.speakingStart);
+      onChunkStartedRef.current?.(chunk.chunkIndex);
+      target.play().catch(onChunkError);
 
       if (pipelinedQueueRef.current.length > 0 && pipelinedQueueRef.current[0].remoteUrl) {
         const nextUrl = pipelinedQueueRef.current[0].remoteUrl;
         const preloader = new Audio();
         preloader.preload = 'auto';
         preloader.src = nextUrl;
-        pipelinedNextAudioRef.current = preloader;
+        pipelinedNextAudioRef.current = { url: nextUrl, element: preloader };
       }
     } else {
       setLastEngine('device');
+      onChunkStartedRef.current?.(chunk.chunkIndex);
       speakDevice(
         chunk.id,
         chunk.text,
         () => {
-          if (token.current !== myToken) return;
+          if (pipelineRunRef.current !== myRun) return;
           playNextChunk();
         },
         chunk.language || 'en',
       );
     }
-  }, [audio, setSpeakingId, speakDevice]);
+  }, [audio, clearChunkWatchdog, releaseAudioElement, setSpeakingId, speakDevice]);
 
   const pipelineChunk = useCallback(
     (chunk: PipelinedChunk) => {
+      if (
+        chunk.playbackGeneration !== undefined &&
+        chunk.playbackGeneration !== playbackGenerationRef.current
+      ) {
+        return;
+      }
       if (speakingIdRef.current !== chunk.id) {
         token.current += 1;
+        pipelineRunRef.current += 1;
+        clearChunkWatchdog();
         pipelinedQueueRef.current = [];
         pipelinedActiveRef.current = null;
         pipelinedFinalizedRef.current = false;
         pipelinedOnDoneRef.current = undefined;
+        if (pipelinedNextAudioRef.current) {
+          releaseAudioElement(pipelinedNextAudioRef.current.element);
+          pipelinedNextAudioRef.current = null;
+        }
         setSpeakingId(chunk.id);
       }
 
@@ -353,14 +506,19 @@ export function useKrishnaVoice(natural = false, avatar = false) {
 
       if (!pipelinedActiveRef.current) {
         playNextChunk();
-      } else if (pipelinedQueueRef.current.length === 1 && chunk.remoteUrl && naturalRef.current) {
+      } else if (
+        pipelinedQueueRef.current.length === 1 &&
+        !pipelinedNextAudioRef.current &&
+        chunk.remoteUrl &&
+        naturalRef.current
+      ) {
         const preloader = new Audio();
         preloader.preload = 'auto';
         preloader.src = chunk.remoteUrl;
-        pipelinedNextAudioRef.current = preloader;
+        pipelinedNextAudioRef.current = { url: chunk.remoteUrl, element: preloader };
       }
     },
-    [playNextChunk, setSpeakingId],
+    [clearChunkWatchdog, playNextChunk, releaseAudioElement, setSpeakingId],
   );
 
   const pipelineFinalize = useCallback(
@@ -389,8 +547,11 @@ export function useKrishnaVoice(natural = false, avatar = false) {
     pipelineChunk,
     pipelineFinalize,
     stop,
+    stopPlayback,
+    beginPlaybackGeneration,
     unlock,
     lastEngine,
+    playbackGeneration: () => playbackGenerationRef.current,
   };
 }
 
@@ -432,6 +593,11 @@ export type Listener = {
 export type ListenOptions = {
   /** Stop by itself after a pause (Talk mode). Off for the mic button, which the user stops by tapping. */
   autoStop?: boolean;
+  /**
+   * If the shared capture stream is already assembling an interruption utterance,
+   * attach this callback instead of clearing the pre-roll and restarting.
+   */
+  reuseIfActive?: boolean;
 };
 
 export function micErrorMessage(error: DictationEnd['error']): string {
@@ -697,15 +863,41 @@ export type TalkTurn = {
 };
 
 export type TalkModeOptions = {
-  onStitch?: (mergedText: string, additionalText: string) => void;
+  /** Called when a validated continuation is queued (only when thought stitching flag is on). */
+  onStitchQueued?: (mergedText: string, additionalText: string) => void;
+  onStitchRejected?: (reason: string, additionalText?: string) => void;
+  isChatPending?: () => boolean;
+  /** Cancel in-flight work and replace with merged user text (only when thought stitching flag is on). */
+  supersedeCorrection?: (mergedText: string, additionalText: string) => void;
+  onTurnStart?: (turnId: number) => void;
+  onPlaybackCompleted?: (generationId: number) => void;
+  onFailure?: (reason: string) => void;
+  onWatchdogCancel?: (reason: string) => void;
 };
 
+function toCompatMode(
+  lifecycle: ConversationState,
+): 'off' | 'listening' | 'thinking' | 'speaking' | 'paused' {
+  switch (lifecycle.state) {
+    case 'idle':
+      return lifecycle.turn > 0 && lifecycle.errorNote ? 'paused' : 'off';
+    case 'listening':
+    case 'transcribing':
+      return 'listening';
+    case 'thinking':
+      return 'thinking';
+    case 'speaking':
+      return 'speaking';
+    case 'error':
+      return 'paused';
+  }
+}
+
 /**
- * Hands-free conversation: listen, send what was heard, speak the reply, listen again.
- * Features Contemplative Silence & Thought Stitching:
- * - Listens actively even during 'thinking' state so late utterances merge automatically.
- * - Holds server reply if devotee is actively speaking continuation thoughts.
- * - Cancels mic cleanly before Krishna speaks so his own voice is never fed back.
+ * Hands-free conversation backed by the authoritative 6-state lifecycle:
+ * Idle -> Listening -> Transcribing -> Thinking -> Speaking -> Listening (+ Error).
+ * The shared microphone stays open while Krishna speaks; barge-in uses that stream.
+ * Automatic thinking-phase thought stitching is disabled unless NEXT_PUBLIC_GITA_THOUGHT_STITCHING=true.
  */
 export function useTalkMode(
   voice: ReturnType<typeof useKrishnaVoice>,
@@ -713,156 +905,234 @@ export function useTalkMode(
   send: (text: string, isStitch?: boolean) => Promise<TalkTurn>,
   options?: TalkModeOptions,
 ) {
-  const [state, dispatch] = useReducer(nextTalkState, TALK_OFF);
-  const live = useRef<TalkState>(state);
-  live.current = state;
+  const [lifecycle, dispatch] = useReducer(nextConversationState, CONVERSATION_IDLE);
+  const live = useRef<ConversationState>(lifecycle);
+  live.current = lifecycle;
   const sendRef = useRef(send);
   sendRef.current = send;
   const speakRef = useRef(voice.speak);
   speakRef.current = voice.speak;
+  const finalizeRef = useRef(voice.pipelineFinalize);
+  finalizeRef.current = voice.pipelineFinalize;
   const listenRef = useRef(dictation.start);
   listenRef.current = dictation.start;
-  const hasSpeechRef = useRef(dictation.hasSpeech);
-  hasSpeechRef.current = dictation.hasSpeech;
-  const onStitchRef = useRef(options?.onStitch);
-  onStitchRef.current = options?.onStitch;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
 
   const { cancel: cancelListening } = dictation;
   const { stop: stopSpeaking } = voice;
 
   const lastSpeechRef = useRef<string>('');
+  const lastThinkingSliceRef = useRef('');
   const inFlightTokenRef = useRef<number>(0);
-  const heldReplyRef = useRef<TalkTurn | null>(null);
+  const stitchingOn = thoughtStitchingEnabled();
 
-  // 1. Listening Phase (Normal speech input)
+  // 1. Listening Phase (authoritative turn capture)
   useEffect(() => {
-    if (state.mode !== 'listening') return;
-    const turn = state.turn;
-    heldReplyRef.current = null;
+    if (lifecycle.state !== 'listening') return;
+    const turn = lifecycle.turn;
+    optionsRef.current?.onTurnStart?.(turn);
 
-    listenRef.current(({ text, error }) => {
-      if (live.current.mode !== 'listening' || live.current.turn !== turn) return;
-      if (error === 'not-allowed' || error === 'failed' || error === 'unavailable') {
-        dispatch({ type: 'failed', note: micErrorMessage(error) });
-        return;
-      }
-      const spoken = text?.trim() ?? '';
-      if (!spoken) {
-        dispatch({ type: 'silence' });
-        return;
-      }
-
-      lastSpeechRef.current = spoken;
-      const myToken = ++inFlightTokenRef.current;
-      dispatch({ type: 'heard', text: spoken });
-
-      void sendRef.current(spoken, false).then((reply) => {
-        if (reply?.aborted || inFlightTokenRef.current !== myToken) return;
-
-        if (reply?.pipelined) {
-          if (live.current.mode === 'thinking') {
-            dispatch({ type: 'replied', pause: reply.pause });
-          }
-          voice.pipelineFinalize('talk', () => dispatch({ type: 'doneSpeaking' }));
+    listenRef.current(
+      ({ text, error }) => {
+        if (
+          (live.current.state !== 'listening' && live.current.state !== 'transcribing') ||
+          live.current.turn !== turn
+        ) {
+          return;
+        }
+        if (error === 'not-allowed' || error === 'failed' || error === 'unavailable') {
+          optionsRef.current?.onFailure?.(`stt_${error}`);
+          dispatch({ type: 'fail', note: micErrorMessage(error) });
+          return;
+        }
+        const spoken = text?.trim() ?? '';
+        if (!spoken) {
+          dispatch({ type: 'silence' });
           return;
         }
 
-        if (live.current.mode !== 'thinking') return;
+        lastSpeechRef.current = spoken;
+        const myToken = ++inFlightTokenRef.current;
+        dispatch({ type: 'transcript_ready', text: spoken, generationId: myToken });
 
-        // If devotee started speaking continuation during thinking:
-        if (hasSpeechRef.current?.()) {
-          heldReplyRef.current = reply;
-          return;
-        }
+        void sendRef.current(spoken, false).then((reply) => {
+          if (reply?.aborted || inFlightTokenRef.current !== myToken) return;
 
-        dispatch({ type: 'replied', pause: reply.pause });
-        speakRef.current('talk', reply.speak, () => dispatch({ type: 'doneSpeaking' }), reply.language, reply.remoteUrl);
-      });
-    });
-  }, [state.mode, state.turn]);
+          const finishSpeaking = () => {
+            if (inFlightTokenRef.current !== myToken) return;
+            optionsRef.current?.onPlaybackCompleted?.(myToken);
+            dispatch({ type: 'speaking_completed', generationId: myToken });
+          };
 
-  // 2. Thinking Phase: Active Listener to remove deaf blindspot and auto-stitch continuation thoughts
-  useEffect(() => {
-    if (state.mode !== 'thinking') return;
-    const turn = state.turn;
-    let cancelled = false;
-
-    // Small grace delay (60ms) to ensure audio hardware handle is ready
-    const timer = window.setTimeout(() => {
-      if (cancelled || live.current.mode !== 'thinking' || live.current.turn !== turn) return;
-
-      function startListeningDuringThinking() {
-        if (cancelled || live.current.mode !== 'thinking' || live.current.turn !== turn) return;
-
-        listenRef.current(({ text, error }) => {
-          if (cancelled || live.current.mode !== 'thinking' || live.current.turn !== turn) return;
-
-          const additional = text?.trim() ?? '';
-          if (!additional) {
-            // No speech recognized in this slice.
-            // If a server reply was held waiting on this check (e.g. cough/noise), play it now!
-            if (heldReplyRef.current && live.current.mode === 'thinking') {
-              const reply = heldReplyRef.current;
-              heldReplyRef.current = null;
-              dispatch({ type: 'replied', pause: reply.pause });
-              speakRef.current('talk', reply.speak, () => dispatch({ type: 'doneSpeaking' }), reply.language, reply.remoteUrl);
-              return;
-            }
-            // Loop listener while Krishna is still reflecting, unless permission failed
-            if (live.current.mode === 'thinking' && live.current.turn === turn && error !== 'not-allowed' && error !== 'failed') {
-              startListeningDuringThinking();
-            }
+          if (reply?.pipelined) {
+            dispatch({
+              type: 'speaking_started',
+              generationId: myToken,
+              pauseAfterSpeaking: reply.pause,
+            });
+            finalizeRef.current('talk', finishSpeaking);
             return;
           }
 
-          // Devotee spoke continuation thought! Thought Stitching triggers:
-          heldReplyRef.current = null;
-          const merged = stitchThoughts(lastSpeechRef.current, additional);
-          lastSpeechRef.current = merged;
+          if (live.current.state !== 'thinking' && live.current.state !== 'speaking') return;
 
-          onStitchRef.current?.(merged, additional);
+          if (!reply?.speak) {
+            optionsRef.current?.onFailure?.('empty_spoken_reply');
+            dispatch({
+              type: 'fail',
+              note: 'Krishna could not speak this reply. Tap to continue.',
+              generationId: myToken,
+            });
+            return;
+          }
 
-          const myToken = ++inFlightTokenRef.current;
-          dispatch({ type: 'stitch', text: merged });
-
-          void sendRef.current(merged, true).then((reply) => {
-            if (reply?.aborted || inFlightTokenRef.current !== myToken) return;
-
-            if (reply?.pipelined) {
-              if (live.current.mode === 'thinking') {
-                dispatch({ type: 'replied', pause: reply.pause });
-              }
-              voice.pipelineFinalize('talk', () => dispatch({ type: 'doneSpeaking' }));
-              return;
-            }
-
-            if (live.current.mode !== 'thinking') return;
-
-            if (hasSpeechRef.current?.()) {
-              heldReplyRef.current = reply;
-              return;
-            }
-
-            dispatch({ type: 'replied', pause: reply.pause });
-            speakRef.current('talk', reply.speak, () => dispatch({ type: 'doneSpeaking' }), reply.language, reply.remoteUrl);
+          dispatch({
+            type: 'speaking_started',
+            generationId: myToken,
+            pauseAfterSpeaking: reply.pause,
           });
+          speakRef.current('talk', reply.speak, finishSpeaking, reply.language, reply.remoteUrl);
         });
+      },
+      { autoStop: true, reuseIfActive: true },
+    );
+  }, [lifecycle.state, lifecycle.turn]);
+
+  // 2. Bounded state watchdogs — prevent indefinite Listening, Transcribing, Thinking, or Speaking
+  useEffect(() => {
+    const current = lifecycle.state;
+    const turn = lifecycle.turn;
+    const gen = lifecycle.generationId;
+
+    if (current === 'listening') {
+      const timer = window.setTimeout(() => {
+        if (live.current.state !== 'listening' || live.current.turn !== turn) return;
+        cancelListening();
+        optionsRef.current?.onFailure?.('listening_watchdog_timeout');
+        dispatch({ type: 'fail', note: 'Listening timed out. Tap mic to speak again.' });
+      }, VOICE_WATCHDOGS_MS.listening);
+      return () => window.clearTimeout(timer);
+    }
+
+    if (current === 'transcribing') {
+      const timer = window.setTimeout(() => {
+        if (live.current.state !== 'transcribing' || live.current.turn !== turn) return;
+        cancelListening();
+        optionsRef.current?.onFailure?.('transcribing_watchdog_timeout');
+        dispatch({ type: 'fail', note: 'Transcription timed out. Tap mic to speak again.' });
+      }, VOICE_WATCHDOGS_MS.transcribing);
+      return () => window.clearTimeout(timer);
+    }
+
+    if (current === 'thinking') {
+      const timer = window.setTimeout(() => {
+        if (live.current.state !== 'thinking' || live.current.turn !== turn) return;
+        inFlightTokenRef.current += 1;
+        stopSpeaking();
+        optionsRef.current?.onWatchdogCancel?.('thinking_watchdog_timeout');
+        optionsRef.current?.onFailure?.('thinking_watchdog_timeout');
+        dispatch({ type: 'fail', note: 'Reply timed out. Tap mic to speak again.', generationId: gen });
+      }, VOICE_WATCHDOGS_MS.thinking);
+      return () => window.clearTimeout(timer);
+    }
+
+    if (current === 'speaking') {
+      const timer = window.setTimeout(() => {
+        if (live.current.state !== 'speaking' || live.current.turn !== turn) return;
+        stopSpeaking();
+        optionsRef.current?.onFailure?.('speaking_watchdog_timeout');
+        dispatch({ type: 'speaking_completed', generationId: gen });
+      }, VOICE_WATCHDOGS_MS.speakingTotal);
+      return () => window.clearTimeout(timer);
+    }
+  }, [lifecycle.state, lifecycle.turn, lifecycle.generationId, cancelListening, stopSpeaking]);
+
+  // 3. Optional Thinking-Phase Thought Stitching (DISABLED by default via feature flag)
+  useEffect(() => {
+    if (!stitchingOn || lifecycle.state !== 'thinking') return;
+    const turn = lifecycle.turn;
+    let cancelled = false;
+    lastThinkingSliceRef.current = '';
+
+    const timer = window.setTimeout(() => {
+      if (cancelled || live.current.state !== 'thinking' || live.current.turn !== turn) return;
+
+      function startListeningDuringThinking() {
+        if (cancelled || live.current.state !== 'thinking' || live.current.turn !== turn) return;
+
+        listenRef.current(
+          ({ text, error }) => {
+            if (cancelled || live.current.state !== 'thinking' || live.current.turn !== turn) return;
+
+            const additional = text?.trim() ?? '';
+            if (!additional) {
+              if (
+                live.current.state === 'thinking' &&
+                live.current.turn === turn &&
+                error !== 'not-allowed' &&
+                error !== 'failed'
+              ) {
+                startListeningDuringThinking();
+              }
+              return;
+            }
+
+            if (additional === lastThinkingSliceRef.current) {
+              optionsRef.current?.onStitchRejected?.('duplicate_transcript', additional);
+              startListeningDuringThinking();
+              return;
+            }
+            lastThinkingSliceRef.current = additional;
+
+            if (!isValidContinuation(additional, lastSpeechRef.current)) {
+              optionsRef.current?.onStitchRejected?.('low_quality', additional);
+              startListeningDuringThinking();
+              return;
+            }
+
+            const merged = stitchThoughts(lastSpeechRef.current, additional);
+            lastSpeechRef.current = merged;
+
+            if (optionsRef.current?.isChatPending?.()) {
+              optionsRef.current?.supersedeCorrection?.(merged, additional);
+              optionsRef.current?.onStitchQueued?.(merged, additional);
+              startListeningDuringThinking();
+              return;
+            }
+
+            optionsRef.current?.onStitchRejected?.('no_pending_chat', additional);
+            startListeningDuringThinking();
+          },
+          { autoStop: true, reuseIfActive: false },
+        );
       }
 
       startListeningDuringThinking();
-    }, 60);
+    }, 0);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       cancelListening();
     };
-  }, [state.mode, state.turn, cancelListening]);
+  }, [stitchingOn, lifecycle.state, lifecycle.turn, cancelListening]);
+
+  const markSpeechEnded = useCallback(() => {
+    if (live.current.state === 'listening') {
+      dispatch({ type: 'speech_ended' });
+    }
+  }, []);
 
   const notifySpeaking = useCallback(() => {
-    if (live.current.mode === 'thinking') {
-      dispatch({ type: 'replied', pause: false });
+    if (live.current.state === 'thinking') {
+      dispatch({
+        type: 'speaking_started',
+        generationId: inFlightTokenRef.current,
+        pauseAfterSpeaking: false,
+      });
     }
+    return true;
   }, []);
 
   const begin = useCallback(() => {
@@ -872,14 +1142,41 @@ export function useTalkMode(
 
   const interrupt = useCallback(() => {
     stopSpeaking();
+    inFlightTokenRef.current += 1;
     dispatch({ type: 'interrupt' });
+  }, [stopSpeaking]);
+
+  const recover = useCallback(() => {
+    stopSpeaking();
+    inFlightTokenRef.current += 1;
+    dispatch({ type: 'recover' });
   }, [stopSpeaking]);
 
   const end = useCallback(() => {
     cancelListening();
     stopSpeaking();
-    dispatch({ type: 'end' });
+    inFlightTokenRef.current += 1;
+    dispatch({ type: 'stop' });
   }, [cancelListening, stopSpeaking]);
 
-  return { state, begin, interrupt, end, notifySpeaking };
+  const compatState = {
+    mode: toCompatMode(lifecycle),
+    state: lifecycle.state,
+    turn: lifecycle.turn,
+    generationId: lifecycle.generationId,
+    misses: lifecycle.misses,
+    pauseAfterSpeaking: lifecycle.pauseAfterSpeaking,
+    note: lifecycle.errorNote,
+  };
+
+  return {
+    state: compatState,
+    lifecycle,
+    begin,
+    markSpeechEnded,
+    interrupt,
+    recover,
+    end,
+    notifySpeaking,
+  };
 }

@@ -33,12 +33,34 @@ export function KrishnaAvatar({ size = 'fullscreen', label }: { size?: 'large' |
     return () => engine.release(container);
   }, []);
 
-  const portraitSrc = size === 'fullscreen' ? '/krishna/portrait-1200.webp' : '/krishna/avatar-512.webp';
+  const portrait =
+    size === 'fullscreen' ? (
+      <picture className="krishna-face-portrait-picture">
+        <source media="(max-width: 768px)" srcSet="/krishna/portrait-mobile.webp" type="image/webp" />
+        <source media="(min-width: 769px)" srcSet="/krishna/portrait-desktop.webp" type="image/webp" />
+        <img
+          className="krishna-face-portrait"
+          src="/krishna/portrait-desktop.webp"
+          alt="Krishna"
+          aria-hidden="true"
+          decoding="async"
+          fetchPriority="high"
+        />
+      </picture>
+    ) : (
+      <img
+        className="krishna-face-portrait"
+        src="/krishna/avatar-512.webp"
+        alt="Krishna"
+        aria-hidden="true"
+        decoding="async"
+      />
+    );
 
   return (
     <div className={`krishna-face krishna-face-${size}`} data-state={state} data-live={LIVE.includes(state) || undefined}>
       <div className="krishna-face-frame">
-        <img className="krishna-face-portrait" src={portraitSrc} alt="Krishna" aria-hidden="true" />
+        {portrait}
         <div ref={stage} className="krishna-face-stage" />
       </div>
       {state === 'connecting' ? (

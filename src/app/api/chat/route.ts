@@ -6,7 +6,13 @@ import { type DevoteeProfile } from '@/lib/profile';
 import { speakableText } from '@/lib/speech';
 import { respond, type ChatResult } from '@/lib/pipeline';
 import { CRISIS_MESSAGE, HELPLINES, mentionsCrisis } from '@/lib/safety';
-import { appendSession, clearSession, completeDraftReply, getSession, registerDraftReply, appendDraftChunk } from '@/lib/session';
+import { clientKey, limits } from '@/lib/rate-limit';
+import { isAbortError } from '@/lib/cancellation';
+import { shouldExtractMemories } from '@/lib/memory-eligibility';
+import { pipelineConfig } from '@/lib/pipeline-config';
+import { logPipelineMetric } from '@/lib/pipeline-metrics';
+import { canSpendTokens, estimateStageTokens } from '@/lib/token-budget';
+import { appendSession, abandonDraftReply, applyPlaybackAck, clearSession, completeDraftReply, draftSpeechChunks, getSession, registerDraftReply, appendDraftChunk, setDraftLanguage, type PlaybackAck } from '@/lib/session';
 import type { PipelineEvent } from '@/lib/stream-reply';
 import { replyText, type Reply } from '@/lib/verify';
 
@@ -26,6 +32,7 @@ export type FinishedTurn = {
   language?: string;
   crisis: { message: string; helplines: typeof HELPLINES } | null;
   usage: { calls: number };
+  error?: string;
   newMemories?: { fact: string; category: MemoryCategory; associatedVerse?: string }[];
 };
 
@@ -36,7 +43,18 @@ type ChatBody = {
   stream?: unknown;
   profile?: unknown;
   memories?: unknown;
+  generationId?: unknown;
+  playbackAck?: unknown;
 };
+
+function parsePlaybackAck(raw: unknown): PlaybackAck | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const ack = raw as Record<string, unknown>;
+  const replyId = typeof ack.replyId === 'string' ? ack.replyId.trim() : '';
+  const chunksHeard = typeof ack.chunksHeard === 'number' && Number.isFinite(ack.chunksHeard) ? Math.floor(ack.chunksHeard) : -1;
+  if (!replyId || chunksHeard < 0 || chunksHeard > 40 || typeof ack.interrupted !== 'boolean') return null;
+  return { replyId, chunksHeard, interrupted: ack.interrupted };
+}
 
 function parseMemories(raw: unknown): CompanionMemory[] {
   if (!Array.isArray(raw)) return [];
@@ -81,13 +99,14 @@ function crisisBlock(crisis: boolean) {
   return crisis ? { message: CRISIS_MESSAGE, helplines: HELPLINES } : null;
 }
 
-function unavailable(crisis: boolean, calls: number): FinishedTurn {
+function unavailable(crisis: boolean, calls: number, error?: string): FinishedTurn {
   return {
     status: 'unavailable' as const,
     guidance: UNAVAILABLE_GUIDANCE,
     verses: [],
     crisis: crisisBlock(crisis),
     usage: { calls },
+    error,
   };
 }
 
@@ -96,7 +115,7 @@ function finish(sessionId: string, message: string, result: ChatResult, existing
   if (result.debug.dropped.length > 0) {
     console.info(JSON.stringify({ event: 'citation_rejected', dropped: result.debug.dropped, status: result.status }));
   }
-  if (result.status === 'unavailable') return unavailable(result.crisis, result.calls);
+  if (result.status === 'unavailable') return unavailable(result.crisis, result.calls, result.debug.reason || 'unavailable');
 
   const guidance = replyText(result.reply);
   const replyId = existingReplyId || randomUUID();
@@ -109,6 +128,8 @@ function finish(sessionId: string, message: string, result: ChatResult, existing
       language: result.language,
       replyId,
       speech: speakableText(result.reply, result.crisis ? CRISIS_MESSAGE : undefined, result.language),
+      speechChunks: draftSpeechChunks(replyId),
+      delivery: 'generated',
     },
   ]);
   completeDraftReply(replyId);
@@ -131,12 +152,23 @@ function failed(message: string, error: unknown) {
 }
 
 /** One JSON event per line: stage, verses, delta, reset, then a final "done" carrying the full reply. */
+function closeStream(controller: ReadableStreamDefaultController<Uint8Array>, open: { current: boolean }): void {
+  if (!open.current) return;
+  open.current = false;
+  try {
+    controller.close();
+  } catch {
+    // Client already disconnected.
+  }
+}
+
 function streamReply(
   request: Request,
   sessionId: string,
   message: string,
   profile?: DevoteeProfile,
   memories?: CompanionMemory[],
+  clientGenerationId?: number,
 ): Response {
   const encoder = new TextEncoder();
   const replyId = randomUUID();
@@ -144,13 +176,13 @@ function streamReply(
 
   const body = new ReadableStream<Uint8Array>({
     async start(controller) {
-      let open = true;
+      const open = { current: true };
       const send = (event: unknown) => {
-        if (!open || request.signal.aborted) return;
+        if (!open.current || request.signal.aborted) return;
         try {
           controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
         } catch {
-          open = false;
+          open.current = false;
         }
       };
 
@@ -161,6 +193,9 @@ function streamReply(
         if (event.type === 'delta') {
           const chunkIndex = appendDraftChunk(replyId, event.text);
           send({ ...event, replyId, chunkIndex });
+        } else if (event.type === 'language') {
+          setDraftLanguage(replyId, event.language);
+          send(event);
         } else if (event.type === 'verses') {
           send({ ...event, crisis: crisisBlock(event.crisis), replyId });
         } else {
@@ -168,34 +203,87 @@ function streamReply(
         }
       };
 
-      let done;
-      try {
-        // The turn is saved even if the reader has gone, so the session history stays complete.
-        const result = await respond(message, getSession(sessionId), emit, profile, memories);
-        done = finish(sessionId, message, result, replyId);
-        // Stream 'done' at once so user is not blocked by background memory extraction
-        send({ type: 'done', ...done });
+      const pipelineCtx = {
+        signal: request.signal,
+        sessionId,
+        replyId,
+        clientGenerationId,
+      };
 
-        if (done.status !== 'unavailable') {
-          const verseKey = result.verses.length > 0 ? `${result.verses[0].chapter}.${result.verses[0].verse}` : undefined;
-          const newMemories = await extractMemories(message, done.guidance, memories, verseKey);
-          if (newMemories.length > 0 && open && !request.signal.aborted) {
-            send({ type: 'memories', newMemories });
+      try {
+        const result = await respond(message, getSession(sessionId), emit, profile, memories, pipelineCtx);
+        if (request.signal.aborted) {
+          abandonDraftReply(replyId);
+          console.info(
+            JSON.stringify({
+              event: 'generation_cancelled',
+              sessionId,
+              replyId,
+              clientGenerationId,
+              reason: 'client_abort_after_respond',
+            }),
+          );
+          closeStream(controller, open);
+          return;
+        }
+        const done = finish(sessionId, message, result, replyId);
+        send({ type: 'done', ...done });
+        console.info(
+          JSON.stringify({
+            event: 'generation_completed',
+            sessionId,
+            replyId,
+            clientGenerationId,
+            status: done.status,
+          }),
+        );
+
+        if (done.status !== 'unavailable' && !request.signal.aborted && pipelineConfig().memoryExtractionEnabled) {
+          const eligible = shouldExtractMemories(message, result.debug.situation.intent, done.status);
+          const budgetOk = canSpendTokens(estimateStageTokens('extract_memory'));
+          if (eligible && budgetOk) {
+            const verseKey = result.verses.length > 0 ? `${result.verses[0].chapter}.${result.verses[0].verse}` : undefined;
+            const newMemories = await extractMemories(message, done.guidance, memories, verseKey, request.signal);
+            if (newMemories.length > 0 && open.current && !request.signal.aborted) {
+              send({ type: 'memories', newMemories });
+            }
+          } else {
+            logPipelineMetric('memory_extraction_skipped', {
+              sessionId,
+              reason: eligible ? 'token_budget' : 'ineligible',
+              intent: result.debug.situation.intent,
+            });
           }
+        } else if (done.status !== 'unavailable' && !request.signal.aborted) {
+          logPipelineMetric('memory_extraction_skipped', {
+            sessionId,
+            reason: 'disabled_by_flag',
+            intent: result.debug.situation.intent,
+          });
+        } else if (request.signal.aborted) {
+          console.info(JSON.stringify({ event: 'memory_extraction_skipped', sessionId, replyId, reason: 'aborted' }));
         }
       } catch (error) {
-        done = failed(message, error);
+        if (isAbortError(error) || request.signal.aborted) {
+          abandonDraftReply(replyId);
+          console.info(
+            JSON.stringify({
+              event: 'generation_cancelled',
+              sessionId,
+              replyId,
+              clientGenerationId,
+              reason: isAbortError(error) ? 'pipeline_abort' : 'client_abort',
+            }),
+          );
+          console.info(JSON.stringify({ event: 'history_commit_skipped', sessionId, replyId, reason: 'cancelled' }));
+          closeStream(controller, open);
+          return;
+        }
+        const done = failed(message, error);
         send({ type: 'done', ...done });
       }
 
-      if (open) {
-        open = false;
-        try {
-          controller.close();
-        } catch {
-          // Already closed by a disconnect.
-        }
-      }
+      closeStream(controller, open);
     },
   });
 
@@ -235,20 +323,59 @@ export async function POST(request: Request): Promise<Response> {
   const profile = parseProfile(body.profile);
   const memories = parseMemories(body.memories);
 
-  if (body.stream === true) return streamReply(request, sessionId, message, profile, memories);
+  if (!limits.chat(clientKey(request))) {
+    return json(
+      {
+        status: 'unavailable',
+        guidance: 'Please wait a moment and speak with me again.',
+        verses: [],
+        crisis: crisisBlock(mentionsCrisis(message)),
+        usage: { calls: 0 },
+        error: 'rate_limited',
+      },
+      429,
+    );
+  }
+
+  const playbackAck = parsePlaybackAck(body.playbackAck);
+  if (playbackAck) {
+    const applied = applyPlaybackAck(sessionId, playbackAck);
+    console.info(JSON.stringify({ event: 'playback_ack', sessionId, applied, interrupted: playbackAck.interrupted, chunksHeard: playbackAck.chunksHeard }));
+  }
+
+  const clientGenerationId = typeof body.generationId === 'number' ? body.generationId : undefined;
+
+  if (body.stream === true) return streamReply(request, sessionId, message, profile, memories, clientGenerationId);
 
   try {
-    const result = await respond(message, getSession(sessionId), undefined, profile, memories);
+    const result = await respond(message, getSession(sessionId), undefined, profile, memories, {
+      signal: request.signal,
+      sessionId,
+      clientGenerationId,
+    });
+    if (request.signal.aborted) {
+      console.info(JSON.stringify({ event: 'history_commit_skipped', sessionId, reason: 'cancelled' }));
+      return json({ status: 'cancelled' as const }, 499);
+    }
     let done = finish(sessionId, message, result);
-    if (done.status !== 'unavailable') {
-      const verseKey = result.verses.length > 0 ? `${result.verses[0].chapter}.${result.verses[0].verse}` : undefined;
-      const newMemories = await extractMemories(message, done.guidance, memories, verseKey);
-      if (newMemories.length > 0) {
-        done = { ...done, newMemories };
+    if (done.status !== 'unavailable' && !request.signal.aborted) {
+      const eligible = shouldExtractMemories(message, result.debug.situation.intent, done.status);
+      if (eligible && canSpendTokens(estimateStageTokens('extract_memory'))) {
+        const verseKey = result.verses.length > 0 ? `${result.verses[0].chapter}.${result.verses[0].verse}` : undefined;
+        const newMemories = await extractMemories(message, done.guidance, memories, verseKey, request.signal);
+        if (newMemories.length > 0) {
+          done = { ...done, newMemories };
+        }
+      } else {
+        logPipelineMetric('memory_extraction_skipped', { sessionId, reason: eligible ? 'token_budget' : 'ineligible' });
       }
     }
     return json(done);
   } catch (error) {
+    if (isAbortError(error) || request.signal.aborted) {
+      console.info(JSON.stringify({ event: 'history_commit_skipped', sessionId, reason: 'cancelled' }));
+      return json({ status: 'cancelled' as const }, 499);
+    }
     return json(failed(message, error));
   }
 }

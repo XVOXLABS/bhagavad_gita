@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { DisplayVerse } from '@/lib/corpus';
-import { KRISHNA_GREETING, generatePersonalizedGreeting } from '@/lib/greeting';
+import { generatePersonalizedGreeting, KRISHNA_GREETING } from '@/lib/greeting';
 import {
   defaultProfile,
   PERSONA_DESCRIPTIONS,
@@ -41,6 +41,11 @@ import {
   getLastSyncedAt,
   formatLastSynced,
 } from '@/lib/sync';
+import { logConversationMetric } from '@/lib/conversation-telemetry';
+import { copyVoiceDiagnostics, voiceDiagnosticsSnapshot } from '@/lib/voice-diagnostics';
+import { turnDiagnostics } from '@/lib/turn-diagnostics';
+import { thoughtStitchingEnabled, voiceDebugEnabled } from '@/lib/voice-config';
+import { GenerationController } from '@/lib/generation-controller';
 import { speakableText } from '@/lib/speech';
 import {
   type DialogueMessage,
@@ -53,11 +58,13 @@ import {
   DIALOGUES_EVENT,
 } from '@/lib/dialogue-history';
 import { useAmbientSound } from '@/lib/ambient-sound';
-import { useBargeIn, BARGE_IN_PREF_KEY } from './use-barge-in';
+import { BARGE_IN_PREF_KEY } from './use-barge-in';
+import { useVoiceCapture } from './use-voice-capture';
 import { avatarEngine } from './avatar/anam-engine';
 import { KrishnaAvatar, useAvatarState } from './avatar/krishna-avatar';
 import {
   CloseIcon,
+  EndCallIcon,
   Lotus,
   MicIcon,
   SendIcon,
@@ -65,13 +72,14 @@ import {
 } from './icons';
 import { useSavedVerses, verseRef, SAVED_EVENT } from './saved';
 import { shareVerse } from './share-card';
+import { clearTalkDraft, readTalkDraft } from './talk-handoff';
 import { uid } from './uid';
 import { VerseCard, type VerseActions, verseToSpeak } from './verse-card';
 import {
+  micErrorMessage,
   readPref,
   useDictation,
   useKrishnaVoice,
-  useRecorder,
   useTalkMode,
   writePref,
   type Listener,
@@ -85,6 +93,7 @@ type Stage = 'understanding' | 'searching' | 'choosing' | 'writing';
 type StreamEvent =
   | { type: 'init'; replyId: string }
   | { type: 'stage'; stage: Stage }
+  | { type: 'language'; language: string }
   | { type: 'verses'; verses: DisplayVerse[]; crisis: Crisis; replyId?: string }
   | { type: 'delta'; field: keyof Reply; text: string; replyId?: string; chunkIndex?: number }
   | { type: 'reset' }
@@ -125,8 +134,9 @@ const UNAVAILABLE_TEXT = 'Let us pause for a moment. Please speak with me again.
 const UNAVAILABLE_SPOKEN = 'Let us pause for a moment. Please speak with me again in a little while.';
 const NATURAL_KEY = 'gita.naturalVoice';
 const AVATAR_KEY = 'gita.avatar';
-const FACE_WAIT_MS = 6000;
 const MIC_LANG_KEY = 'gita.micLang';
+const CAPTION_PREF_KEY = 'gita.captions';
+const CAPTION_PREF_EVENT = 'gita-captions';
 const MIC_LANGS = [
   { code: 'en-IN', label: 'English (India)' },
   { code: 'hi-IN', label: 'Hindi (हिंदी)' },
@@ -143,6 +153,7 @@ const MIC_LANGS = [
 async function readStream(
   body: ReadableStream<Uint8Array>,
   onEvent: (event: StreamEvent) => void,
+  signal?: AbortSignal,
 ): Promise<ChatResponse | null> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -159,6 +170,10 @@ async function readStream(
     }
   };
   for (; ;) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
     const { value, done: finished } = await reader.read();
     if (finished) break;
     buffer += decoder.decode(value, { stream: true });
@@ -189,6 +204,55 @@ function getDevoteeDisplayName(profile: DevoteeProfile, user: User | null): stri
     return raw;
   }
   return 'Devotee';
+}
+
+function VoiceDebugPanel({
+  sttMode,
+  micOpen,
+  mode,
+}: {
+  sttMode: string;
+  micOpen: boolean;
+  mode: string;
+}) {
+  const [text, setText] = useState('no completed turns');
+  useEffect(() => {
+    const tick = () => {
+      const snap = voiceDiagnosticsSnapshot();
+      const latest = snap.turns[snap.turns.length - 1];
+      const diag = turnDiagnostics.latest();
+      const ms = (value: number | null | undefined) => (value == null ? 'unavailable' : `${value} ms`);
+      setText(
+        [
+          `state ${mode} · stt ${sttMode} · mic ${micOpen ? 'open' : 'closed'} · socket ${snap.live.socket}`,
+          diag
+            ? `speech=${diag.speechDetected} final=${diag.utteranceFinalized} chat=${diag.chatStarted} claude=${diag.claudeReturnedText} tts=${diag.ttsStarted} play=${diag.playbackStarted}/${diag.playbackCompleted}${diag.failureReason ? ` fail=${diag.failureReason}` : ''}`
+            : 'no turn diagnostics yet',
+          latest
+            ? `end→final ${ms(latest.endOfSpeechToTurnFinalizedMs)} · partial ${ms(latest.speechOnsetToFirstPartialMs)} · playback-start ${ms(latest.endOfSpeechToPlaybackStartMs)}`
+            : 'no completed turns',
+        ].join('\n'),
+      );
+    };
+    tick();
+    const id = window.setInterval(tick, 500);
+    return () => window.clearInterval(id);
+  }, [micOpen, mode, sttMode]);
+
+  return (
+    <aside className="sanctuary-caption-text" style={{ whiteSpace: 'pre-wrap', opacity: 0.8, fontSize: 12 }}>
+      {text}
+      <button
+        type="button"
+        onClick={() => {
+          const summary = copyVoiceDiagnostics();
+          void navigator.clipboard?.writeText(summary);
+        }}
+      >
+        Copy diagnostics
+      </button>
+    </aside>
+  );
 }
 
 export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
@@ -227,12 +291,16 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
   const [naturalPref, setNaturalPref] = useState(true);
   const [avatarPref, setAvatarPref] = useState(true);
   const [bargeInPref, setBargeInPref] = useState(true);
+  const [captionsPref, setCaptionsPref] = useState(true);
   const [micLang, setMicLang] = useState('en-IN');
   const [sttDown, setSttDown] = useState(false);
   const [messages, setMessages] = useState<UiMessage[]>([]);
   const [pending, setPending] = useState<'send' | null>(null);
   const [isStitching, setIsStitching] = useState(false);
-  const inFlightAbortRef = useRef<AbortController | null>(null);
+  const generationControllerRef = useRef(new GenerationController());
+  const pendingChatGenRef = useRef<number | null>(null);
+  const talkTurnRef = useRef(0);
+  const replyLanguageRef = useRef('en');
   const lastUserMsgIdRef = useRef<string | null>(null);
   const ambient = useAmbientSound();
 
@@ -241,20 +309,52 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
 
   const naturalVoice = service.tts && naturalPref;
   const avatarOn = naturalVoice && service.avatar && avatarPref;
-  const voice = useKrishnaVoice(naturalVoice, avatarOn);
+  const heardChunksRef = useRef(0);
+  const speechReplyRef = useRef<string | null>(null);
+  const playbackAckRef = useRef<{ replyId: string; chunksHeard: number; interrupted: boolean } | null>(null);
+  const greetingPlayedRef = useRef(false);
+  const greetingInFlightRef = useRef(false);
+  const greetingAudioStartedRef = useRef(false);
+  const voice = useKrishnaVoice(naturalVoice, avatarOn, {
+    onChunkStarted: (chunkIndex) => {
+      heardChunksRef.current = Math.max(heardChunksRef.current, chunkIndex + 1);
+      turnDiagnostics.markTtsStarted();
+    },
+    onPlaybackStarted: () => {
+      turnDiagnostics.markPlaybackStarted();
+      if (greetingInFlightRef.current) greetingAudioStartedRef.current = true;
+    },
+  });
   useAvatarState();
 
-  const recorder = useRecorder(micLang, service.stt && naturalPref && !sttDown);
+  const bargeInHandlerRef = useRef<() => void>(() => undefined);
+  const speechEndedHandlerRef = useRef<() => void>(() => undefined);
+  const endCompanionCallRef = useRef<() => void>(() => undefined);
+  const capture = useVoiceCapture(micLang, service.stt && naturalPref && !sttDown, {
+    onBargeIn: () => bargeInHandlerRef.current(),
+    onSpeechDetected: () => {
+      turnDiagnostics.markSpeechDetected();
+    },
+    onTranscribingStart: () => {
+      turnDiagnostics.markSpeechEnded();
+      speechEndedHandlerRef.current();
+    },
+  });
   const browserDictation = useDictation(micLang);
-  const dictation: Listener = recorder.supported
+  const dictation: Listener = capture.supported
     ? {
-      ...recorder,
+      ...capture,
       start: (onEnd, options) =>
-        recorder.start((result) => {
+        capture.start((result) => {
           if (result.error === 'unavailable') setSttDown(true);
+          if (result.text?.trim()) {
+            turnDiagnostics.markUtteranceFinalized(capture.sttMode);
+          } else if (result.error && result.error !== 'no-speech') {
+            turnDiagnostics.markFailure(`stt_${result.error}`);
+          }
           onEnd(result);
         }, options),
-      hasSpeech: recorder.hasSpeech,
+      hasSpeech: capture.hasSpeech,
     }
     : browserDictation;
 
@@ -418,6 +518,9 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
     setNaturalPref(readPref(NATURAL_KEY) !== '0');
     setAvatarPref(readPref(AVATAR_KEY) !== '0');
     setBargeInPref(readPref(BARGE_IN_PREF_KEY) !== '0');
+    setCaptionsPref(readPref(CAPTION_PREF_KEY) !== '0');
+    const onCaptionPref = () => setCaptionsPref(readPref(CAPTION_PREF_KEY) !== '0');
+    window.addEventListener(CAPTION_PREF_EVENT, onCaptionPref);
     const savedLang = readPref(MIC_LANG_KEY);
     if (savedLang && MIC_LANGS.some((item) => item.code === savedLang)) setMicLang(savedLang);
 
@@ -431,6 +534,7 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
     return () => {
       window.removeEventListener(PROFILE_EVENT, onProfileChange);
       window.removeEventListener(MEMORIES_EVENT, onMemoriesChange);
+      window.removeEventListener(CAPTION_PREF_EVENT, onCaptionPref);
       window.clearTimeout(hashCleanTimer);
       authSubscription?.data?.subscription?.unsubscribe();
       if (streamIntervalRef.current) {
@@ -519,7 +623,7 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
       textareaRef.current.style.height = 'auto';
       textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 140)}px`;
     }
-  }, [draft]);
+  }, [draft, dictation.interim]);
 
   // Sync past dialogues from local storage whenever dialogues change
   useEffect(() => {
@@ -555,6 +659,16 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
         setHistoryView('directory');
         setHistoryOpen(true);
         url.searchParams.delete('history');
+        window.history.replaceState({}, '', url.pathname + (url.search ? url.search : ''));
+      }
+      const waiting = readTalkDraft();
+      if (waiting) {
+        setDraft(waiting);
+        clearTalkDraft();
+      }
+      if (url.searchParams.get('today') === '1') {
+        setCallActive(true);
+        url.searchParams.delete('today');
         window.history.replaceState({}, '', url.pathname + (url.search ? url.search : ''));
       }
     }
@@ -645,7 +759,23 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
     return list;
   }, [messages]);
 
+  function cancelVoiceGeneration(reason: Parameters<GenerationController['cancel']>[0]) {
+    const gen = generationControllerRef.current.cancel(reason);
+    if (gen !== null) {
+      logConversationMetric('generation_cancel_requested', { sessionId, turnId: talkTurnRef.current, generationId: gen, reason });
+      logConversationMetric('generation_cancelled', { sessionId, turnId: talkTurnRef.current, generationId: gen, reason });
+    }
+    voice.stopPlayback();
+    pendingChatGenRef.current = null;
+    setIsStitching(false);
+  }
+
   function startNewDialogue() {
+    cancelVoiceGeneration('new_dialogue');
+    greetingInFlightRef.current = false;
+    greetingPlayedRef.current = false;
+    greetingAudioStartedRef.current = false;
+    capture.release();
     voice.stop();
     talk.end();
     setMessages([]);
@@ -706,32 +836,35 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
       : undefined;
   }
 
-  async function withFace(speakNow: () => void) {
-    if (!avatarOn) {
-      speakNow();
+  function clearStitchingForGeneration(generationId: number) {
+    if (pendingChatGenRef.current === generationId) {
+      pendingChatGenRef.current = null;
+    }
+    if (!generationControllerRef.current.isCurrent(generationId)) {
       return;
     }
-    await Promise.race([
-      avatarEngine().connect(),
-      new Promise((resolve) => window.setTimeout(resolve, FACE_WAIT_MS)),
-    ]);
-    speakNow();
+    setIsStitching(false);
   }
 
-  async function sendMessage(text: string, isStitch = false): Promise<TalkTurn> {
+  async function sendMessage(text: string, isStitch = false, playbackId = 'text-reply'): Promise<TalkTurn> {
     const message = text.trim();
     if (!message) return { speak: '', pause: true };
+    const { generationId, signal } = generationControllerRef.current.start(
+      isStitch ? 'correction' : 'new_message',
+    );
+    pendingChatGenRef.current = generationId;
+    voice.beginPlaybackGeneration(generationId);
     setPending('send');
+    replyLanguageRef.current = profile.language || 'en';
     setDraft('');
     wordQueueRef.current = [];
     currentWindowRef.current = '';
     setCaption('');
     setIsStreaming(false);
 
-    // Cleanly cancel any previous in-flight request before sending a new or stitched thought
-    inFlightAbortRef.current?.abort();
-    const controller = new AbortController();
-    inFlightAbortRef.current = controller;
+    logConversationMetric('generation_started', { sessionId, turnId: talkTurnRef.current, generationId });
+    logConversationMetric('chat_started', { sessionId, turnId: talkTurnRef.current, generationId });
+    turnDiagnostics.markChatStarted(generationId);
 
     if (isStitch && lastUserMsgIdRef.current) {
       // Thought Stitching: seamlessly update existing devotee bubble without fragments
@@ -775,14 +908,29 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
       });
 
     const onEvent = (event: StreamEvent) => {
-      if (controller.signal.aborted) return;
+      if (!generationControllerRef.current.isCurrent(generationId) || signal.aborted) {
+        if (event.type === 'delta') {
+          logConversationMetric('stale_response_discarded', {
+            sessionId,
+            turnId: talkTurnRef.current,
+            generationId,
+            reason: 'stale_generation',
+          });
+        }
+        return;
+      }
       if (event.type === 'init') {
         pipelinedReplyId = event.replyId;
+        speechReplyRef.current = event.replyId;
+        heardChunksRef.current = 0;
+      } else if (event.type === 'language') {
+        replyLanguageRef.current = event.language || replyLanguageRef.current;
       } else if (event.type === 'verses') {
         if (event.verses.length > 0 || event.crisis) {
           patchDraft((item) => ({ ...item, verses: event.verses, crisis: event.crisis }));
         }
       } else if (event.type === 'delta') {
+        turnDiagnostics.markClaudeText();
         pushWordsToStream(event.text, false);
         patchDraft((item) => ({
           ...item,
@@ -791,7 +939,7 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
 
         // Latency Optimization & Voice Pipelining:
         // Begin speech playback immediately as soon as Sentence 1 arrives!
-        if (voice.supported && !controller.signal.aborted) {
+        if (voice.supported && !signal.aborted) {
           const rId = event.replyId || pipelinedReplyId;
           const cIdx = typeof event.chunkIndex === 'number' ? event.chunkIndex : chunkCounter++;
           const remoteUrl = rId
@@ -799,19 +947,28 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
             : undefined;
 
           if (!hasStartedVoicePipelining) {
-            hasStartedVoicePipelining = true;
             talk.notifySpeaking();
+            hasStartedVoicePipelining = true;
+            turnDiagnostics.markTtsStarted();
+            capture.markFirstAssistantAudio();
+            logConversationMetric('audio_playback_started', {
+              sessionId,
+              turnId: talkTurnRef.current,
+              generationId,
+            });
           }
 
           voice.pipelineChunk({
-            id: callActive ? 'talk' : id,
+            id: playbackId,
             text: event.text,
             chunkIndex: cIdx,
             remoteUrl,
-            language: profile?.language || 'en',
+            language: replyLanguageRef.current || 'en',
+            playbackGeneration: generationId,
           });
         }
       } else if (event.type === 'memories') {
+        if (!generationControllerRef.current.isCurrent(generationId)) return;
         if (event.newMemories && event.newMemories.length > 0) {
           const merged = mergeMemories(readMemories(), event.newMemories as CompanionMemory[]);
           writeMemories(merged);
@@ -820,6 +977,10 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
           flash(`Krishna remembered: "${snippet}…"`);
         }
       } else if (event.type === 'reset') {
+        if (hasStartedVoicePipelining) {
+          voice.stopPlayback();
+          hasStartedVoicePipelining = false;
+        }
         wordQueueRef.current = [];
         currentWindowRef.current = '';
         setCaption('');
@@ -831,24 +992,60 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, message, stream: true, profile, memories }),
-        signal: controller.signal,
+        body: JSON.stringify({
+          sessionId,
+          message,
+          stream: true,
+          profile,
+          memories,
+          generationId,
+          playbackAck: playbackAckRef.current ?? undefined,
+        }),
+        signal,
       });
+      if (response.ok) playbackAckRef.current = null;
 
-      if (controller.signal.aborted) {
+      if (signal.aborted || !generationControllerRef.current.isCurrent(generationId)) {
+        logConversationMetric('chat_aborted', { sessionId, turnId: talkTurnRef.current, generationId });
+        clearStitchingForGeneration(generationId);
         setMessages((curr) => withoutDraft(curr));
         return { speak: '', pause: true, aborted: true };
+      }
+
+      if (response.status === 429) {
+        logConversationMetric('chat_rate_limited', {
+          sessionId,
+          turnId: talkTurnRef.current,
+          generationId,
+          reason: 'http_429',
+        });
+        clearStitchingForGeneration(generationId);
+        let crisis: ChatResponse['crisis'] = null;
+        try {
+          const payload = (await response.json()) as ChatResponse;
+          crisis = payload.crisis ?? null;
+        } catch {
+          // Plain 429 with no JSON body.
+        }
+        setMessages((curr) => [
+          ...withoutDraft(curr),
+          { id: uid(), role: 'error', text: UNAVAILABLE_TEXT, crisis, timestamp: Date.now() },
+        ]);
+        pushWordsToStream(UNAVAILABLE_TEXT, true);
+        return { speak: UNAVAILABLE_SPOKEN, pause: true };
       }
 
       const streamed = response.ok && response.body && (response.headers.get('content-type') ?? '').includes('ndjson');
-      const data = streamed ? await readStream(response.body!, onEvent) : ((await response.json()) as ChatResponse);
+      const data = streamed ? await readStream(response.body!, onEvent, signal) : ((await response.json()) as ChatResponse);
 
-      if (controller.signal.aborted) {
+      if (signal.aborted || !generationControllerRef.current.isCurrent(generationId)) {
+        logConversationMetric('chat_aborted', { sessionId, turnId: talkTurnRef.current, generationId });
+        clearStitchingForGeneration(generationId);
         setMessages((curr) => withoutDraft(curr));
         return { speak: '', pause: true, aborted: true };
       }
 
-      if (data?.newMemories && data.newMemories.length > 0) {
+      if (data?.newMemories && data.newMemories.length > 0 && generationControllerRef.current.isCurrent(generationId)) {
         const merged = mergeMemories(readMemories(), data.newMemories);
         writeMemories(merged);
         setMemories(merged);
@@ -857,6 +1054,15 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
       }
 
       if (!data || !response.ok || data.status === 'unavailable') {
+        const reason = data?.error ?? 'unavailable';
+        turnDiagnostics.markFailure(`chat_${reason}`);
+        logConversationMetric(reason === 'rate_limited' ? 'chat_rate_limited' : 'chat_unavailable', {
+          sessionId,
+          turnId: talkTurnRef.current,
+          generationId,
+          reason,
+        });
+        clearStitchingForGeneration(generationId);
         const crisis = data?.crisis ?? null;
         const fallbackText = data?.error || data?.guidance || UNAVAILABLE_TEXT;
         setMessages((curr) => [
@@ -879,11 +1085,13 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
       ]);
 
       const spoken = speakableText(reply, crisis?.message, language);
+      if (spoken || data.guidance) turnDiagnostics.markClaudeText();
       if (!streamed) {
         pushWordsToStream(spoken || data.guidance, true);
       }
       const remoteUrl = ttsUrl(replyId);
-      setIsStitching(false);
+      logConversationMetric('generation_completed', { sessionId, turnId: talkTurnRef.current, generationId });
+      logConversationMetric('chat_completed', { sessionId, turnId: talkTurnRef.current, generationId });
       return {
         speak: spoken,
         pause: Boolean(crisis),
@@ -892,37 +1100,158 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
         pipelined: hasStartedVoicePipelining,
       };
     } catch (err) {
-      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (
+        signal.aborted ||
+        !generationControllerRef.current.isCurrent(generationId) ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        logConversationMetric('chat_aborted', { sessionId, turnId: talkTurnRef.current, generationId });
+        clearStitchingForGeneration(generationId);
         setMessages((curr) => withoutDraft(curr));
         return { speak: '', pause: true, aborted: true };
       }
+      logConversationMetric('conversation_state_changed', {
+        sessionId,
+        turnId: talkTurnRef.current,
+        generationId,
+        reason: 'chat_error',
+      });
+      turnDiagnostics.markFailure('chat_network_error');
+      clearStitchingForGeneration(generationId);
       setMessages((curr) => [...withoutDraft(curr), { id: uid(), role: 'error', text: UNAVAILABLE_TEXT, crisis: null, timestamp: Date.now() }]);
       pushWordsToStream(UNAVAILABLE_TEXT, true);
       return { speak: UNAVAILABLE_SPOKEN, pause: true };
     } finally {
-      if (inFlightAbortRef.current === controller) {
+      if (generationControllerRef.current.isCurrent(generationId)) {
         setPending(null);
+        if (pendingChatGenRef.current === generationId) {
+          pendingChatGenRef.current = null;
+          setIsStitching(false);
+        }
       }
     }
   }
 
-  const talk = useTalkMode(voice, dictation, sendMessage, {
-    onStitch: () => {
-      setIsStitching(true);
+  const talk = useTalkMode(voice, dictation, (text, isStitch) => sendMessage(text, Boolean(isStitch), 'talk'), {
+    isChatPending: () => pending === 'send',
+    onTurnStart: (turnId) => {
+      turnDiagnostics.startTurn(turnId, capture.supported ? capture.sttMode : 'off');
+      if (capture.hasSpeech?.()) turnDiagnostics.markSpeechDetected();
+    },
+    onPlaybackCompleted: () => {
+      turnDiagnostics.markPlaybackCompleted();
+    },
+    onFailure: (reason) => {
+      turnDiagnostics.markFailure(reason);
+    },
+    onWatchdogCancel: () => {
+      cancelVoiceGeneration('explicit_stop');
+      stopKrishnaSpeaking();
+    },
+    supersedeCorrection: thoughtStitchingEnabled()
+      ? (merged) => {
+          const gen = pendingChatGenRef.current;
+          if (gen === null) return;
+          logConversationMetric('stitch_detected', { sessionId, turnId: talkTurnRef.current, generationId: gen });
+          logConversationMetric('generation_superseded', {
+            sessionId,
+            turnId: talkTurnRef.current,
+            generationId: gen,
+            reason: 'correction',
+          });
+          setIsStitching(true);
+          voice.stopPlayback();
+          logConversationMetric('tts_request_cancelled', {
+            sessionId,
+            turnId: talkTurnRef.current,
+            generationId: gen,
+            reason: 'supersede_correction',
+          });
+          if (lastUserMsgIdRef.current) {
+            setMessages((curr) =>
+              curr.map((item) => (item.id === lastUserMsgIdRef.current ? { ...item, text: merged } : item)),
+            );
+          }
+          void sendMessage(merged, true, 'talk');
+        }
+      : undefined,
+    onStitchQueued: thoughtStitchingEnabled()
+      ? () => {
+          setIsStitching(true);
+        }
+      : undefined,
+    onStitchRejected: (reason) => {
+      logConversationMetric('stitch_rejected', {
+        sessionId,
+        turnId: talkTurnRef.current,
+        generationId: pendingChatGenRef.current ?? undefined,
+        reason,
+      });
     },
   });
 
-  /** Streams the initial greeting words in sync with voice audio, strictly within 2 lines */
+  speechEndedHandlerRef.current = () => {
+    talk.markSpeechEnded();
+  };
+
+  useEffect(() => {
+    talkTurnRef.current = talk.state.turn;
+    turnDiagnostics.setState(talk.lifecycle.state);
+    logConversationMetric('conversation_state_changed', {
+      sessionId,
+      turnId: talk.state.turn,
+      reason: talk.lifecycle.state,
+    });
+    if (typeof window !== 'undefined') {
+      (window as unknown as { __gitaVoiceDiagnostics?: unknown }).__gitaVoiceDiagnostics = () => ({
+        lifecycle: talk.lifecycle,
+        sttTransport: capture.supported ? capture.sttMode : 'off',
+        micOpen: capture.micOpen,
+        latest: turnDiagnostics.latest(),
+        history: turnDiagnostics.history(),
+      });
+    }
+  }, [talk.lifecycle, talk.state.turn, sessionId, capture.supported, capture.sttMode, capture.micOpen]);
+
+  function markGreetingInterrupted() {
+    if (!greetingInFlightRef.current) return;
+    greetingInFlightRef.current = false;
+    greetingPlayedRef.current = true;
+  }
+
+  function finishGreetingAndListen(playbackFailed: boolean) {
+    if (!greetingInFlightRef.current) return;
+    greetingInFlightRef.current = false;
+    greetingPlayedRef.current = true;
+    capture.markPlaybackStopped();
+    if (playbackFailed) flash('Could not play greeting · Tap mic to speak');
+    talk.begin();
+  }
+
+  /** Streams the initial greeting words in sync with greeting TTS, then opens listening. */
   function startCompanion() {
     unlockAudio();
+    if (greetingInFlightRef.current || greetingPlayedRef.current) {
+      if (!callActive) setCallActive(true);
+      return;
+    }
+    greetingInFlightRef.current = true;
+    greetingAudioStartedRef.current = false;
     setCallActive(true);
     const greetingObj = generatePersonalizedGreeting(profile, memories);
     pushWordsToStream(greetingObj.text, true);
-
-    void withFace(() => {
-      unlockAudio();
-      const remoteUrl = !greetingObj.isPersonalized ? '/api/tts?greeting=1' : undefined;
-      voice.speak('greeting', greetingObj.text, () => talk.begin(), greetingObj.language, remoteUrl);
+    capture.setPlaybackActive(true);
+    voice.speak(
+      'greeting',
+      KRISHNA_GREETING,
+      () => finishGreetingAndListen(!greetingAudioStartedRef.current),
+      'en',
+      naturalVoice ? '/api/tts?greeting=1' : undefined,
+    );
+    if (!capture.supported) return;
+    void capture.acquire().then((result) => {
+      if (result !== 'ok') flash(micErrorMessage(result));
+      if (greetingInFlightRef.current) capture.setPlaybackActive(true);
     });
   }
 
@@ -942,18 +1271,47 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
 
   const isSpeaking = Boolean(voice.speakingId) || talk.state.mode === 'speaking';
 
-  // Hands-Free Voice Barge-In (ChatGPT Advanced Voice Mode style):
-  // Listens via Acoustic Echo Cancellation (AEC) while Krishna speaks.
-  // When the devotee speaks aloud, automatically cuts Krishna off and starts listening!
-  useBargeIn({
-    enabled: bargeInPref,
-    isSpeaking,
-    onBargeIn: () => {
-      stopKrishnaSpeaking();
-      talk.interrupt();
-      flash('I hear you… listening');
-    },
-  });
+  function markSpeechInterrupted() {
+    const replyId = speechReplyRef.current;
+    if (!replyId) return;
+    playbackAckRef.current = {
+      replyId,
+      chunksHeard: heardChunksRef.current,
+      interrupted: true,
+    };
+  }
+
+  bargeInHandlerRef.current = () => {
+    markSpeechInterrupted();
+    markGreetingInterrupted();
+    turnDiagnostics.markInterrupted('barge_in');
+    cancelVoiceGeneration('barge_in');
+    stopKrishnaSpeaking();
+    capture.markPlaybackStopped();
+    talk.interrupt();
+    flash('I hear you… listening');
+  };
+
+  useEffect(() => {
+    capture.setPlaybackActive(isSpeaking);
+  }, [isSpeaking, capture.setPlaybackActive]);
+
+  useEffect(() => {
+    capture.setBargeInEnabled(bargeInPref);
+  }, [bargeInPref, capture.setBargeInEnabled]);
+
+  useEffect(() => {
+    capture.setTraceContext(sessionId, talk.state.turn);
+  }, [sessionId, talk.state.turn, capture.setTraceContext]);
+
+  useEffect(() => {
+    const controller = generationControllerRef.current;
+    const stopVoice = voice.stopPlayback;
+    return () => {
+      controller.cancel('component_unmount');
+      stopVoice();
+    };
+  }, [voice.stopPlayback]);
 
   // Play ambient flute and tanpura soundscape on mount / first user interaction
   useEffect(() => {
@@ -978,6 +1336,54 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
     ambient.duck(isSpeaking);
   }, [isSpeaking, ambient]);
 
+
+  function handleStopVoice() {
+    markSpeechInterrupted();
+    markGreetingInterrupted();
+    turnDiagnostics.markInterrupted('explicit_stop');
+    cancelVoiceGeneration('explicit_stop');
+    stopKrishnaSpeaking();
+    capture.markPlaybackStopped();
+    if (callActive) talk.interrupt();
+  }
+
+  /** Ends the live voice session: closes the mic, stops Krishna, and returns to the welcome state. */
+  function endCompanionCall() {
+    markSpeechInterrupted();
+    markGreetingInterrupted();
+    turnDiagnostics.markInterrupted('explicit_stop');
+    cancelVoiceGeneration('explicit_stop');
+    stopKrishnaSpeaking();
+    capture.markPlaybackStopped();
+    capture.release();
+    voice.stop();
+    avatarEngine().stop();
+    avatarEngine().disconnect();
+    talk.end();
+    greetingInFlightRef.current = false;
+    greetingPlayedRef.current = false;
+    greetingAudioStartedRef.current = false;
+    setPending(null);
+    setCallActive(false);
+    setCaption('');
+    setIsStreaming(false);
+  }
+
+  endCompanionCallRef.current = endCompanionCall;
+
+  useEffect(() => {
+    if (!callActive) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return;
+      event.preventDefault();
+      endCompanionCallRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [callActive]);
+
   function handleMicTap() {
     unlockAudio();
     if (!callActive) {
@@ -986,13 +1392,16 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
     }
 
     if (isSpeaking) {
-      // Instant Barge-In: immediately interrupt Krishna and start listening to the devotee
-      stopKrishnaSpeaking();
-      talk.interrupt();
+      handleStopVoice();
       return;
     }
 
-    if (talk.state.mode === 'listening') {
+    if (talk.lifecycle.state === 'error') {
+      talk.recover();
+      return;
+    }
+
+    if (talk.lifecycle.state === 'listening' || talk.lifecycle.state === 'transcribing') {
       talk.interrupt();
     } else {
       talk.begin();
@@ -1011,7 +1420,15 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
           unlockAudio();
           voice.speak('text-reply', turn.speak, undefined, turn.language, turn.remoteUrl);
         } else {
-          voice.pipelineFinalize('text-reply');
+          voice.pipelineFinalize('text-reply', () => {
+            const replyId = speechReplyRef.current;
+            if (!replyId || playbackAckRef.current?.interrupted) return;
+            playbackAckRef.current = {
+              replyId,
+              chunksHeard: heardChunksRef.current,
+              interrupted: false,
+            };
+          });
         }
       }
     });
@@ -1021,22 +1438,30 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
   const citedVerse = lastAssistant && lastAssistant.verses.length > 0 ? lastAssistant.verses[0] : null;
   const lastCrisis = lastAssistant?.crisis;
   const currentMode = talk.state.mode;
-  const isHearingUser = currentMode === 'listening' && (dictation.level > 0.22 || Boolean(dictation.hasSpeech?.()));
-
+  const lifecycleState = talk.lifecycle.state;
+  const isHearingUser =
+    lifecycleState === 'listening' && (dictation.level > 0.22 || Boolean(dictation.hasSpeech?.()));
+  const liveTranscript =
+    !draft.trim() && (lifecycleState === 'listening' || lifecycleState === 'transcribing' || dictation.transcribing)
+      ? dictation.interim
+      : '';
+  const composerValue = liveTranscript || draft;
   let statusText = 'Radhe Radhe, my friend';
   if (!callActive) {
     statusText = 'Krishna is present with you';
-  } else if (dictation.transcribing) {
-    statusText = 'Krishna heard you…';
-  } else if (currentMode === 'listening') {
+  } else if (lifecycleState === 'error') {
+    statusText = talk.lifecycle.errorNote || 'Something went wrong · Tap mic to continue';
+  } else if (lifecycleState === 'transcribing' || dictation.transcribing) {
+    statusText = 'Transcribing your words…';
+  } else if (lifecycleState === 'listening') {
     statusText = isHearingUser ? 'Krishna hears you…' : 'Speak now · Krishna is listening';
-  } else if (isStitching) {
+  } else if (thoughtStitchingEnabled() && isStitching) {
     statusText = 'Connecting your thought…';
-  } else if (currentMode === 'thinking' || pending === 'send') {
+  } else if (lifecycleState === 'thinking' || pending === 'send') {
     statusText = 'Krishna is thinking…';
-  } else if (currentMode === 'speaking' || voice.speakingId) {
-    statusText = 'Krishna is speaking…';
-  } else if (currentMode === 'paused') {
+  } else if (lifecycleState === 'speaking' || voice.speakingId) {
+    statusText = 'Krishna is speaking… · Stop anytime';
+  } else if (lifecycleState === 'idle') {
     statusText = 'Paused · Tap mic to speak again';
   }
 
@@ -1057,8 +1482,31 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
       {/* 2. Soft Vignette Overlay */}
       <div className="sanctuary-scrim" aria-hidden="true" />
 
-      {/* Sacred Top HUD Controls (Ambient Soundscape Chip) */}
+      {/* Sacred Top HUD Controls (Captions + Ambient Soundscape) */}
       <div className="sanctuary-top-hud">
+        <button
+          type="button"
+          className={`sanctuary-ambient-chip ${captionsPref ? 'sanctuary-ambient-active' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setCaptionsPref((on) => {
+              const next = !on;
+              writePref(CAPTION_PREF_KEY, next ? '1' : '0');
+              window.dispatchEvent(new Event(CAPTION_PREF_EVENT));
+              return next;
+            });
+          }}
+          title={captionsPref ? 'Hide Krishna’s captions' : 'Show Krishna’s captions'}
+          aria-label={captionsPref ? 'Turn captions off' : 'Turn captions on'}
+          aria-pressed={captionsPref}
+        >
+          <span className="ambient-chip-icon" aria-hidden="true">
+            CC
+          </span>
+          <span className="ambient-chip-text">
+            {captionsPref ? 'Captions: On' : 'Captions: Off'}
+          </span>
+        </button>
         <button
           type="button"
           className={`sanctuary-ambient-chip ${ambient.enabled ? 'sanctuary-ambient-active' : ''}`}
@@ -1090,11 +1538,20 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
             type="button"
             className="sanctuary-welcome-start-btn"
             onClick={startCompanion}
-            aria-label="Speak with Krishna"
+            aria-label="Speak with Krishna. Tap to speak."
           >
             <Lotus className="welcome-lotus" />
             <span className="welcome-main-text">Speak with Krishna</span>
-            <span className="welcome-subtext">Tap to hear Krishna’s voice</span>
+            <span className="welcome-subrow">
+              <MicIcon className="welcome-mic" />
+              <span className="welcome-subtext">Tap to speak</span>
+              <span className="welcome-waves" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+                <span />
+              </span>
+            </span>
           </button>
         ) : (
           <div className="sanctuary-status-pill" role="status">
@@ -1150,19 +1607,11 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
         ) : null}
 
         {/* Live Streaming Subtitles — Cinematic with No Static Container Box */}
-        {caption ? (
+        {captionsPref && caption ? (
           <div className="sanctuary-streaming-caption" aria-live="polite">
             <p className="sanctuary-caption-text">
               {caption}
               {isStreaming ? <span className="streaming-cursor" aria-hidden="true" /> : null}
-            </p>
-          </div>
-        ) : !callActive ? (
-          <div className="sanctuary-streaming-caption">
-            <p className="sanctuary-caption-text sanctuary-caption-invitation">
-              {profile.preferredName
-                ? `Radhe Radhe, ${profile.preferredName}. I am right here with you.`
-                : 'Radhe Radhe, my friend. I am right here with you.'}
             </p>
           </div>
         ) : null}
@@ -1210,7 +1659,7 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
           <textarea
             ref={textareaRef}
             rows={1}
-            className="bar-textarea"
+            className={`bar-textarea${liveTranscript ? ' bar-textarea-live' : ''}`}
             placeholder={
               dictation.transcribing
                 ? 'Krishna heard you…'
@@ -1222,12 +1671,29 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
                     ? 'Krishna is thinking…'
                     : 'Share what is on your heart with Krishna…'
             }
-            value={draft}
+            value={composerValue}
             maxLength={2000}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={Boolean(pending)}
+            aria-live={liveTranscript ? 'polite' : undefined}
           />
+
+          {callActive ? (
+            <button
+              type="button"
+              className="bar-end-call-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                endCompanionCall();
+              }}
+              title="End call with Krishna"
+              aria-label="End call"
+            >
+              <EndCallIcon className="bar-icon" />
+              <span className="bar-end-call-label">End</span>
+            </button>
+          ) : null}
 
           {/* Radiant Golden Send Button on the Right */}
           <button
@@ -1240,6 +1706,7 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
             <SendIcon />
           </button>
         </form>
+        {voiceDebugEnabled() ? <VoiceDebugPanel sttMode={capture.sttMode} micOpen={capture.micOpen} mode={lifecycleState} /> : null}
       </div>
 
       {/* Slide-Up Verse Drawer / Modal */}

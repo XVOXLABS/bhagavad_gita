@@ -7,6 +7,7 @@ export type Stage = 'understanding' | 'searching' | 'choosing' | 'writing';
 /** What the pipeline reports while it works; the chat route turns these into NDJSON lines. */
 export type PipelineEvent =
   | { type: 'stage'; stage: Stage }
+  | { type: 'language'; language: string }
   | { type: 'verses'; verses: DisplayVerse[]; crisis: boolean }
   | { type: 'delta'; field: ReplyField; text: string }
   | { type: 'reset' };

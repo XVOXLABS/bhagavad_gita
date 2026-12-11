@@ -40,7 +40,8 @@ test('semantic search ranks the closest verse first', () => {
   });
   assert.equal(shortlist.mode, 'semantic');
   assert.equal(shortlist.refs[0], '2.20');
-  assert.equal(shortlist.refs.length, SHORTLIST_SIZE);
+  assert.ok(shortlist.refs.length >= 1);
+  assert.ok(shortlist.refs.length <= SHORTLIST_SIZE);
 });
 
 test('without a query vector, search falls back to keywords even when verse vectors exist', () => {

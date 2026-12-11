@@ -1,3 +1,5 @@
+import { mergeSignals } from './cancellation';
+
 const API = 'https://api.elevenlabs.io/v1';
 
 export type ElevenConfig = {
@@ -67,6 +69,7 @@ export async function streamSpeech(
   config: ElevenConfig = elevenConfig(),
   fetcher: typeof fetch = fetch,
   format: SpeechFormat = 'mp3',
+  signal?: AbortSignal,
 ): Promise<ReadableStream<Uint8Array>> {
   if (!config.ttsEnabled) throw new ElevenError('disabled', 'ElevenLabs speech is not configured');
   const response = await fetcher(
@@ -79,7 +82,7 @@ export async function streamSpeech(
         Accept: format === 'pcm' ? 'audio/pcm' : 'audio/mpeg',
       },
       body: JSON.stringify({ text, model_id: config.ttsModel, voice_settings: KRISHNA_VOICE_SETTINGS }),
-      signal: AbortSignal.timeout(30_000),
+      signal: mergeSignals(signal, 30_000),
     },
   );
   if (!response.ok || !response.body) throw await failure(response);
@@ -127,6 +130,30 @@ export async function deleteTranscription(
   } catch {
     return false;
   }
+}
+
+/** Single-use browser token for realtime Scribe (never log the token). */
+export async function createRealtimeScribeToken(
+  options: { maxSessionDurationSeconds?: number } = {},
+  config: ElevenConfig = elevenConfig(),
+  fetcher: typeof fetch = fetch,
+): Promise<string> {
+  if (!config.sttEnabled) throw new ElevenError('disabled', 'ElevenLabs transcription is not configured');
+  const url = new URL(`${API}/single-use-token/realtime_scribe`);
+  if (options.maxSessionDurationSeconds) {
+    url.searchParams.set('max_session_duration_seconds', String(options.maxSessionDurationSeconds));
+  }
+  const response = await fetcher(url.toString(), {
+    method: 'POST',
+    headers: { 'xi-api-key': config.apiKey },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw await failure(response);
+  const data = (await response.json()) as { token?: unknown };
+  if (typeof data.token !== 'string' || !data.token) {
+    throw new ElevenError('failed', 'ElevenLabs token response missing token');
+  }
+  return data.token;
 }
 
 export type Transcript = { text: string; language: string | null };

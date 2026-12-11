@@ -107,15 +107,28 @@ export type VadState = { startedAt: number; heardSpeech: boolean; lastVoiceAt: n
 export const VAD = {
   /** RMS level (0-1) above which the frame counts as speech. */
   speechLevel: 0.035,
-  silenceAfterSpeechMs: 1800,
+  silenceAfterSpeechMs: 1000,
   noSpeechMs: 15_000,
   maxMs: 60_000,
 };
 
+/**
+ * Barge-in is RMS energy on the shared capture stream (echo-cancelled).
+ *
+ * - startupGraceMs / graceThreshold: AEC is still converging when Krishna starts.
+ *   Detection stays on so early "wait" is not ignored; the threshold is higher.
+ * - minDurationMs 180: "wait", "stop", and "இருங்க" are typically ≥180ms; clicks are not.
+ * - postTriggerDelayMs 0: no hardware handoff when the mic is already open.
+ * - preRollMs 800: keep the syllables spoken before the interrupt is confirmed.
+ */
 export const BARGE_IN_DEFAULTS = {
-  threshold: 0.075,
-  minDurationMs: 280,
-  checkIntervalMs: 60,
+  threshold: 0.07,
+  graceThreshold: 0.12,
+  minDurationMs: 180,
+  checkIntervalMs: 50,
+  startupGraceMs: 80,
+  postTriggerDelayMs: 0,
+  preRollMs: 800,
 };
 
 export type BargeInTracker = {
@@ -161,13 +174,21 @@ export function startVad(now: number): VadState {
 }
 
 /** Called for every audio frame while recording; says when to stop listening. */
-export function nextVadState(state: VadState, rms: number, now: number, autoStop = true): VadState {
+export function nextVadState(
+  state: VadState,
+  rms: number,
+  now: number,
+  autoStop = true,
+  silenceAfterSpeechMs = VAD.silenceAfterSpeechMs,
+): VadState {
   if (state.stop) return state;
   const voiced = rms >= VAD.speechLevel;
   const next = { ...state, heardSpeech: state.heardSpeech || voiced, lastVoiceAt: voiced ? now : state.lastVoiceAt };
   if (now - state.startedAt >= VAD.maxMs) return { ...next, stop: true, reason: 'max' };
   if (!autoStop) return next;
-  if (next.heardSpeech && now - next.lastVoiceAt >= VAD.silenceAfterSpeechMs) return { ...next, stop: true, reason: 'silence' };
+  if (next.heardSpeech && now - next.lastVoiceAt >= silenceAfterSpeechMs) {
+    return { ...next, stop: true, reason: 'silence' };
+  }
   if (!next.heardSpeech && now - state.startedAt >= VAD.noSpeechMs) return { ...next, stop: true, reason: 'no-speech' };
   return next;
 }

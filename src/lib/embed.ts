@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { isAbortError, mergeSignals, throwIfAborted } from './cancellation';
 
 const JINA_URL = 'https://api.jina.ai/v1/embeddings';
 export const EMBED_DIMS = 1024;
@@ -44,8 +45,9 @@ type JinaResponse = {
 export async function jinaEmbed(
   texts: string[],
   task: EmbedTask,
-  options: { timeoutMs?: number; model?: string } = {},
+  options: { timeoutMs?: number; model?: string; signal?: AbortSignal } = {},
 ): Promise<{ vectors: Float32Array[]; tokens: number }> {
+  throwIfAborted(options.signal, 'embedding');
   const apiKey = process.env.JINA_API_KEY?.trim();
   if (!apiKey) throw new Error('JINA_API_KEY is not set');
   const response = await fetch(JINA_URL, {
@@ -57,7 +59,7 @@ export async function jinaEmbed(
       dimensions: EMBED_DIMS,
       input: texts.map((text) => ({ text })),
     }),
-    signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
+    signal: mergeSignals(options.signal, options.timeoutMs ?? 30_000),
   });
   const body = (await response.json().catch(() => ({}))) as JinaResponse;
   if (!response.ok || !Array.isArray(body.data)) {
@@ -120,7 +122,8 @@ function warnOnce(detail: string): void {
 }
 
 /** Embeds the user's words for search. Returns null whenever semantic search cannot run, so callers fall back to keywords. */
-export async function embedQuery(text: string): Promise<Float32Array | null> {
+export async function embedQuery(text: string, signal?: AbortSignal): Promise<Float32Array | null> {
+  throwIfAborted(signal, 'embedding');
   const stored = loadVerseVectors();
   if (!stored) {
     warnOnce('verse-embeddings.json is missing; run scripts/embed-verses.ts');
@@ -142,12 +145,13 @@ export async function embedQuery(text: string): Promise<Float32Array | null> {
     return hit;
   }
   try {
-    const { vectors } = await jinaEmbed([key], 'retrieval.query', { timeoutMs: 8_000 });
+    const { vectors } = await jinaEmbed([key], 'retrieval.query', { timeoutMs: 8_000, signal });
     const vector = vectors[0];
     queryCache.set(key, vector);
     if (queryCache.size > QUERY_CACHE_SIZE) queryCache.delete(queryCache.keys().next().value as string);
     return vector;
   } catch (error) {
+    if (isAbortError(error)) throw error;
     console.info(JSON.stringify({ event: 'embedding_failed', detail: redactJina(error instanceof Error ? error.message : 'failed') }));
     return null;
   }

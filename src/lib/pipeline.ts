@@ -13,8 +13,15 @@ import {
   RETRY_NOT_JSON,
   SAFE_NO_MATCH,
 } from './prompt';
-import { buildShortlist, queryText, type Shortlist, type Situation } from './retrieve';
+import { buildShortlist, queryText, rankVerses, shortlistTargetSize, type Shortlist, type Situation } from './retrieve';
+import { isAbortError, throwIfAborted } from './cancellation';
 import { mentionsCrisis } from './safety';
+import { tryAutoSelectFromRanking } from './auto-select';
+import { pipelineConfig } from './pipeline-config';
+import { logPipelineMetric } from './pipeline-metrics';
+import { detectFastIntent, routeIntent } from './intent-router';
+import { bindReservation, estimateStageTokens, releaseUnusedReservation, reservationStatus, reserveStages, reserveTokens } from './token-budget';
+import { llmFailureReason } from './llm-errors';
 import { CONVERSE_KEYS, REPLY_KEYS, SentenceGate, type PipelineEvent } from './stream-reply';
 import { lastCitations, lastLanguage, type SessionMessage } from './session';
 import {
@@ -52,7 +59,37 @@ export type ChatResult = {
 
 export type Emit = (event: PipelineEvent) => void;
 
+export type RespondContext = {
+  signal?: AbortSignal;
+  sessionId?: string;
+  replyId?: string;
+  clientGenerationId?: number;
+};
+
 const EMPTY_REPLY: Reply = { acknowledge: '', connection: '', step: '' };
+
+function logPipelineStage(
+  stage: string,
+  phase: 'started' | 'completed' | 'cancelled',
+  ctx?: RespondContext,
+): void {
+  const name =
+    phase === 'cancelled' ? 'pipeline_stage_cancelled' : phase === 'started' ? 'pipeline_stage_started' : 'pipeline_stage_completed';
+  console.info(
+    JSON.stringify({
+      event: name,
+      stage,
+      sessionId: ctx?.sessionId,
+      replyId: ctx?.replyId,
+      clientGenerationId: ctx?.clientGenerationId,
+    }),
+  );
+}
+
+function logProviderFailure(step: string, reason: 'auth_failed' | 'rate_limited' | 'timeout'): void {
+  const event = reason === 'auth_failed' ? 'llm_auth_failed' : reason === 'rate_limited' ? 'llm_rate_limited' : 'llm_timeout';
+  console.info(JSON.stringify({ event, step }));
+}
 
 function refsOf(verses: DisplayVerse[]): string[] {
   return verses.map((verse) => `${verse.chapter}.${verse.verse}`);
@@ -86,126 +123,15 @@ function streamer(
   };
 }
 
-/** Fast heuristic intent detector to skip extractSituation LLM call for simple greetings and acknowledgments. */
-export function detectFastIntent(message: string, previousLanguage?: string): Situation | null {
-  if (mentionsCrisis(message)) return null;
+export { detectFastIntent } from './intent-router';
 
-  const trimmed = message.trim();
-  const words = trimmed.split(/\s+/);
-  if (words.length > 8) return null; // Dilemmas and verse questions are typically longer
-
-  const clean = trimmed.toLowerCase().replace(/[.,!?;:।॥"']/g, '').trim();
-
-  const COMPANION_QUERIES = [
-    'how are you', 'how are you doing', 'what are you doing', 'what are you up to', 'what\'s up', 'whats up', 'wyd',
-    'did you eat', 'have you eaten', 'had your dinner', 'had your lunch', 'had lunch', 'had dinner',
-    'talk to me', 'talk with me', 'let\'s talk', 'lets talk', 'speak with me', 'just wanted to chat',
-    'i am bored', 'im bored', 'feeling bored', 'bore adikuthu', 'bore adikkuthu',
-    'kya kar rahe ho', 'khana khaya', 'kaise ho',
-    'சாப்பிட்டியா', 'சாப்டியா', 'சாப்பிட்டீங்களா', 'என்ன பண்ற', 'என்ன பண்றீங்க',
-    'எப்படி இருக்க', 'எப்படி இருக்கீங்க', 'சும்மா பேசலாம்', 'பேசுடா', 'பேசுங்க',
-    'bore அடிக்குது', 'போர் அடிக்குது',
-  ];
-
-  const isCompanion = COMPANION_QUERIES.some((q) => clean === q || clean.includes(q));
-
-  if (isCompanion) {
-    const isTa = /[஀-௿]/.test(trimmed) || clean.includes('adikuthu') || clean.includes('pesu');
-    const isHi = /[ऀ-ॿ]/.test(trimmed) || clean.includes('kaise') || clean.includes('kya');
-    const detectedLang = isTa ? 'ta' : isHi ? 'hi' : previousLanguage || 'en';
-
-    return {
-      intent: 'companion',
-      replyLanguage: detectedLang,
-      emotions: [],
-      situation: '',
-      need: '',
-      themes: [],
-      crisis: false,
-      continuesPrevious: false,
-    };
-  }
-
-  const ACKS = new Set([
-    'thank you', 'thanks', 'thank you krishna', 'thanks krishna', 'dhanyawad', 'shukriya', 'nandri',
-    'ok', 'okay', 'got it', 'sure', 'alright', 'i agree', 'will do', 'i will do that', 'yes', 'understood',
-    'fine', 'cool',
-    'okay krishna', 'ok krishna', 'thanks krishna', 'thank you krishna',
-    'சரி', 'சரிங்க', 'சரி கிருஷ்ணா', 'சரிங்க கிருஷ்ணா', 'ஓகே கிருஷ்ணா', 'நன்றி', 'நன்றி கிருஷ்ணா', 'ரொம்ப நன்றி',
-  ]);
-
-  const isAck =
-    ACKS.has(clean) ||
-    [...ACKS].some((a) => clean === a || clean.startsWith(`${a} `) || clean.endsWith(` ${a}`));
-
-  if (isAck) {
-    const isTa = /[஀-௿]/.test(trimmed) || clean.includes('nandri') || clean.includes('sari');
-    const isHi = /[ऀ-ॿ]/.test(trimmed) || clean.includes('dhanyawad') || clean.includes('shukriya');
-    const detectedLang = isTa ? 'ta' : isHi ? 'hi' : previousLanguage || 'en';
-
-    return {
-      intent: 'acknowledgment',
-      replyLanguage: detectedLang,
-      emotions: [],
-      situation: '',
-      need: '',
-      themes: [],
-      crisis: false,
-      continuesPrevious: true,
-    };
-  }
-
-  const GREETINGS = new Set([
-    'hi', 'hello', 'hey', 'namaste', 'namaskar', 'pranam', 'pranaam',
-    'radhe radhe', 'radhey radhey', 'jai shri krishna', 'hare krishna',
-    'good morning', 'good evening', 'good afternoon', 'good day',
-    'vanakkam', 'namaskaram',
-  ]);
-
-  const cleanWords = clean.split(/\s+/);
-  const firstWord = cleanWords[0];
-  const firstTwo = cleanWords.slice(0, 2).join(' ');
-
-  const isGreeting =
-    GREETINGS.has(clean) ||
-    GREETINGS.has(firstWord) ||
-    GREETINGS.has(firstTwo);
-
-  if (isGreeting) {
-    const isTa = /[஀-௿]/.test(trimmed) || clean.includes('vanakkam') || clean.includes('namaskaram');
-    const isHi = /[ऀ-ॿ]/.test(trimmed) || clean.includes('namaste') || clean.includes('pranam');
-    const detectedLang = isTa ? 'ta' : isHi ? 'hi' : previousLanguage || 'en';
-
-    return {
-      intent: 'greeting',
-      replyLanguage: detectedLang,
-      emotions: [],
-      situation: '',
-      need: '',
-      themes: [],
-      crisis: false,
-      continuesPrevious: false,
-    };
-  }
-
-  const ABOUT_ME = new Set([
-    'who are you', 'what are you', 'are you real', 'how do you work', 'tell me about yourself',
-  ]);
-
-  if (ABOUT_ME.has(clean)) {
-    return {
-      intent: 'about_me',
-      replyLanguage: previousLanguage || 'en',
-      emotions: [],
-      situation: '',
-      need: '',
-      themes: [],
-      crisis: false,
-      continuesPrevious: false,
-    };
-  }
-
-  return null;
+function logBudgetExceeded(stage: string, ctx: RespondContext | undefined, estimate: number): void {
+  logPipelineMetric('token_budget_exceeded', {
+    stage,
+    sessionId: ctx?.sessionId,
+    clientGenerationId: ctx?.clientGenerationId,
+    estimate,
+  });
 }
 
 /**
@@ -218,52 +144,184 @@ export async function respond(
   emit?: Emit,
   profile?: DevoteeProfile | null,
   memories?: CompanionMemory[] | null,
+  ctx?: RespondContext,
 ): Promise<ChatResult> {
+  const signal = ctx?.signal;
+  throwIfAborted(signal, 'pipeline_start');
   let calls = 0;
   const priorRefs = [...new Set(history.flatMap((turn) => turn.citations ?? []))];
   const previousLanguage = lastLanguage(history) ?? profile?.language;
 
+  logPipelineStage('understanding', 'started', ctx);
   emit?.({ type: 'stage', stage: 'understanding' });
 
-  // 1. Fast-path intent check: skips 450ms LLM call for greetings and conversational acknowledgments
-  const fastSituation = detectFastIntent(message, previousLanguage);
+  const routed = pipelineConfig().v3Optimizations
+    ? routeIntent(message, history, previousLanguage)
+    : { situation: detectFastIntent(message, previousLanguage), route: 'legacy' };
+  if (routed.situation) {
+    logPipelineMetric('intent_routed', {
+      route: routed.route,
+      intent: routed.situation.intent,
+      sessionId: ctx?.sessionId,
+      clientGenerationId: ctx?.clientGenerationId,
+    });
+  }
 
   let situation: Situation;
   let queryVectorPromise: Promise<Float32Array | null> | null = null;
+  const holds = new Map<string, string>();
 
-  if (fastSituation) {
-    situation = fastSituation;
+  const holdStage = (stage: string): string | null => {
+    if (!pipelineConfig().v3Optimizations) return null;
+    const existing = holds.get(stage);
+    if (existing && reservationStatus(existing) === 'open') return existing;
+    const id = reserveTokens({
+      estimate: estimateStageTokens(stage),
+      stage,
+      sessionId: ctx?.sessionId,
+      generationId: ctx?.clientGenerationId,
+    });
+    if (!id) {
+      logBudgetExceeded(stage, ctx, estimateStageTokens(stage));
+      return null;
+    }
+    holds.set(stage, id);
+    return id;
+  };
+
+  if (routed.situation) {
+    situation = routed.situation;
   } else {
-    // 2. Speculatively start embedding query concurrently with LLM situation extraction
-    queryVectorPromise = embedQuery(message).catch(() => null);
+    // Optional speculative embedding (disabled by default during stabilization so non-verse turns never call Jina).
+    if (pipelineConfig().speculativeEmbedEnabled) {
+      queryVectorPromise = embedQuery(message, signal).catch((error) => {
+        if (isAbortError(error)) throw error;
+        return null;
+      });
+    }
 
     try {
+      throwIfAborted(signal, 'before_situation');
+      const admitted = pipelineConfig().v3Optimizations
+        ? reserveStages([
+            {
+              estimate: estimateStageTokens('situation'),
+              stage: 'situation',
+              sessionId: ctx?.sessionId,
+              generationId: ctx?.clientGenerationId,
+            },
+            {
+              estimate: estimateStageTokens('converse'),
+              stage: 'converse',
+              sessionId: ctx?.sessionId,
+              generationId: ctx?.clientGenerationId,
+            },
+          ])
+        : null;
+      if (pipelineConfig().v3Optimizations && !admitted) {
+        logBudgetExceeded('situation+converse', ctx, estimateStageTokens('situation') + estimateStageTokens('converse'));
+        return {
+          status: 'unavailable',
+          reply: EMPTY_REPLY,
+          verses: [],
+          crisis: mentionsCrisis(message),
+          language: previousLanguage ?? 'en',
+          calls,
+          debug: { situation: fallbackSituation(message, previousLanguage), shortlist: [], mode: 'none', reason: 'token_budget', dropped: [] },
+        };
+      }
+      if (admitted) {
+        holds.set('situation', admitted[0]!);
+        holds.set('converse', admitted[1]!);
+      }
+      logPipelineMetric('llm_call_started', { stage: 'situation', sessionId: ctx?.sessionId });
       calls += 1;
-      situation = parseSituation(await extractSituation(message, history, profile), message, previousLanguage);
+      situation = parseSituation(
+        await bindReservation(holds.get('situation'), () => extractSituation(message, history, profile, signal)),
+        message,
+        previousLanguage,
+      );
+      logPipelineMetric('llm_call_completed', { stage: 'situation', sessionId: ctx?.sessionId });
     } catch (error) {
+      if (isAbortError(error)) throw error;
+      const providerReason = llmFailureReason(error);
+      if (providerReason) {
+        logProviderFailure('situation', providerReason);
+        return {
+          status: 'unavailable',
+          reply: EMPTY_REPLY,
+          verses: [],
+          crisis: mentionsCrisis(message),
+          language: previousLanguage ?? 'en',
+          calls,
+          debug: { situation: fallbackSituation(message, previousLanguage), shortlist: [], mode: 'none', reason: providerReason, dropped: [] },
+        };
+      }
       console.info(JSON.stringify({ event: 'situation_failed', detail: safeErrorMessage(error) }));
       situation = fallbackSituation(message, previousLanguage);
     }
   }
 
+  throwIfAborted(signal, 'after_situation');
+  logPipelineStage('understanding', 'completed', ctx);
+
   const crisis = mentionsCrisis(message) || situation.crisis;
   if (crisis) situation = { ...situation, intent: 'problem', crisis: true };
   const language = situation.replyLanguage;
+  emit?.({ type: 'language', language });
   const debug: ChatResult['debug'] = { situation, shortlist: [], mode: 'none', reason: '', dropped: [] };
   console.info(JSON.stringify({ event: 'intent', intent: situation.intent, language, crisis }));
 
   // A language switch re-expresses the last guidance; it is not a new situation.
+  const priorCite = lastCitations(history);
   const restate =
-    situation.intent === 'language_request' && lastCitations(history).length > 0 && previousLanguage !== language;
+    situation.intent === 'language_request' && priorCite.length > 0 && previousLanguage !== language;
+  // "Explain that" stays on the verse already given instead of starting a new search.
+  const stayOnVerse = situation.intent === 'follow_up' && priorCite.length > 0;
 
-  if (!needsVerse(situation.intent) && !restate) {
+  if (!needsVerse(situation.intent) && !restate && !stayOnVerse) {
+    logPipelineStage('converse', 'started', ctx);
     emit?.({ type: 'stage', stage: 'writing' });
     const live = streamer(emit, CONVERSE_KEYS, language, [], message);
     let text: string | null = null;
     try {
+      throwIfAborted(signal, 'before_converse');
+      const converseHold = holdStage('converse');
+      if (pipelineConfig().v3Optimizations && !converseHold) {
+        return {
+          status: 'unavailable',
+          reply: EMPTY_REPLY,
+          verses: [],
+          crisis: false,
+          language,
+          calls,
+          debug,
+        };
+      }
+      logPipelineMetric('llm_call_started', { stage: 'converse', sessionId: ctx?.sessionId });
       calls += 1;
-      text = parseConversation(await writeConversation(message, history, situation, live?.onText, profile, memories));
+      text = parseConversation(
+        await bindReservation(converseHold, () =>
+          writeConversation(message, history, situation, live?.onText, profile, memories, signal),
+        ),
+      );
     } catch (error) {
+      if (isAbortError(error)) throw error;
+      const providerReason = llmFailureReason(error);
+      if (providerReason) {
+        logProviderFailure('converse', providerReason);
+        if (live?.gate.emitted) emit?.({ type: 'reset' });
+        debug.reason = providerReason;
+        return {
+          status: 'unavailable',
+          reply: EMPTY_REPLY,
+          verses: [],
+          crisis: false,
+          language,
+          calls,
+          debug,
+        };
+      }
       console.info(JSON.stringify({ event: 'converse_failed', detail: safeErrorMessage(error) }));
     }
     if (!text || live?.gate.leaked || guidanceLeaks(text, language)) {
@@ -272,6 +330,7 @@ export async function respond(
     }
     text = stripEchoedInput(text, message, language);
     text = tidyOpener(text);
+    logPipelineStage('converse', 'completed', ctx);
     return {
       status: 'conversation',
       reply: { acknowledge: text, connection: '', step: '' },
@@ -283,17 +342,40 @@ export async function respond(
     };
   }
 
+  const unusedConverse = holds.get('converse');
+  if (unusedConverse && reservationStatus(unusedConverse) === 'open') {
+    releaseUnusedReservation(unusedConverse);
+    holds.delete('converse');
+  }
+
   let verses: DisplayVerse[];
-  if (restate) {
-    verses = versesFor(lastCitations(history));
+  if (restate || stayOnVerse) {
+    verses = versesFor(priorCite);
   } else {
+    throwIfAborted(signal, 'before_search');
+    logPipelineStage('search', 'started', ctx);
     emit?.({ type: 'stage', stage: 'searching' });
-    const queryVector = (await queryVectorPromise) ?? (await embedQuery(queryText(message, situation)));
-    const shortlist = buildShortlist({
+    const searchStarted = Date.now();
+    const queryVector = queryVectorPromise
+      ? await queryVectorPromise
+      : await embedQuery(queryText(message, situation), signal);
+    throwIfAborted(signal, 'after_embedding');
+    const rankedInput = {
       message,
       situation,
       queryVector,
       pinnedRefs: situation.continuesPrevious ? priorRefs : [],
+    };
+    const { ranked } = rankVerses(rankedInput);
+    const shortlist = buildShortlist(rankedInput);
+    logPipelineMetric('retrieval_duration_ms', {
+      ms: Date.now() - searchStarted,
+      sessionId: ctx?.sessionId,
+    });
+    logPipelineMetric('retrieval_shortlist_size', {
+      size: shortlist.refs.length,
+      mode: shortlist.mode,
+      sessionId: ctx?.sessionId,
     });
     debug.shortlist = shortlist.refs;
     debug.mode = shortlist.mode;
@@ -302,42 +384,79 @@ export async function respond(
     );
 
     async function select(note?: string): Promise<{ result: SelectionResult; reason: string } | null> {
+      throwIfAborted(signal, 'before_select');
+      const selectHold = holdStage('select');
+      if (pipelineConfig().v3Optimizations && !selectHold) return null;
+      logPipelineMetric('llm_call_started', { stage: 'select', sessionId: ctx?.sessionId });
       calls += 1;
-      const parsed = parseSelection(await selectVerses(message, situation, shortlist, priorRefs, note));
+      const parsed = parseSelection(
+        await bindReservation(selectHold, () => selectVerses(message, situation, shortlist, priorRefs, note, signal)),
+      );
       if (!parsed) return null;
       const result = evaluateSelection(parsed, shortlist.refs);
       debug.dropped.push(...result.dropped);
+      logPipelineMetric('llm_call_completed', { stage: 'select', sessionId: ctx?.sessionId });
       return { result, reason: parsed.reason };
     }
 
     let chosen: { result: SelectionResult; reason: string } | null;
+    logPipelineStage('select', 'started', ctx);
     emit?.({ type: 'stage', stage: 'choosing' });
+    const cfg = pipelineConfig();
     try {
-      chosen = await select();
-      if (!chosen || chosen.result.status === 'needs_citations') {
-        chosen = await select(chosen ? RETRY_BAD_CITATIONS : RETRY_NOT_JSON);
-      }
-      if (
-        chosen?.result.status === 'answered' &&
-        citesOnlyPrior(message, priorRefs, refsOf(chosen.result.verses))
-      ) {
-        const varied = await select(RETRY_DIFFERENT_VERSE);
-        if (varied?.result.status === 'answered' && !citesOnlyPrior(message, priorRefs, refsOf(varied.result.verses))) {
-          chosen = varied;
+      const auto =
+        cfg.v3Optimizations && cfg.autoSelectEnabled
+          ? tryAutoSelectFromRanking(ranked, shortlist.refs, cfg.autoSelectMinScore, cfg.autoSelectMinGap)
+          : null;
+      if (auto?.status === 'answered') {
+        chosen = { result: auto, reason: 'auto_rank' };
+        logPipelineMetric('llm_call_skipped', { stage: 'select', reason: 'auto_rank', sessionId: ctx?.sessionId });
+      } else {
+        chosen = await select();
+        if (!chosen || chosen.result.status === 'needs_citations') {
+          throwIfAborted(signal, 'before_select_retry');
+          chosen = await select(chosen ? RETRY_BAD_CITATIONS : RETRY_NOT_JSON);
+        }
+        if (
+          cfg.v3Optimizations &&
+          !cfg.skipSelectVariationRetry &&
+          chosen?.result.status === 'answered' &&
+          !situation.continuesPrevious &&
+          citesOnlyPrior(message, priorRefs, refsOf(chosen.result.verses))
+        ) {
+          throwIfAborted(signal, 'before_select_variation');
+          const varied = await select(RETRY_DIFFERENT_VERSE);
+          if (varied?.result.status === 'answered' && !citesOnlyPrior(message, priorRefs, refsOf(varied.result.verses))) {
+            chosen = varied;
+          }
         }
       }
     } catch (error) {
-      console.info(JSON.stringify({ event: 'select_failed', detail: safeErrorMessage(error) }));
+      if (isAbortError(error)) throw error;
+      const providerReason = llmFailureReason(error);
+      if (providerReason) {
+        logProviderFailure('select', providerReason);
+        debug.reason = providerReason;
+      } else {
+        console.info(JSON.stringify({ event: 'select_failed', detail: safeErrorMessage(error) }));
+      }
       return { status: 'unavailable', reply: EMPTY_REPLY, verses: [], crisis, language, calls, debug };
     }
+    logPipelineStage('select', 'completed', ctx);
     verses = chosen?.result.status === 'answered' ? chosen.result.verses : [];
     debug.reason = chosen?.reason ?? '';
   }
 
   const status: ChatResult['status'] = verses.length > 0 ? 'answered' : 'no_strong_match';
   const sanskrit = verses.map((verse) => verse.sanskrit);
-  const baseNote = restate ? RESTATE_NOTE : undefined;
+  const baseNote = restate
+    ? RESTATE_NOTE
+    : stayOnVerse
+      ? 'The person is asking about the guidance and verse already given. Explain that same teaching more simply. Do not switch to a new verse or invent a new life story.'
+      : undefined;
 
+  throwIfAborted(signal, 'before_write');
+  logPipelineStage('write', 'started', ctx);
   emit?.({ type: 'verses', verses, crisis });
   emit?.({ type: 'stage', stage: 'writing' });
   // With no verse the connection is dropped below, so it is never streamed either.
@@ -346,15 +465,36 @@ export async function respond(
 
   let reply: Reply | null = null;
   try {
+    const writeHold = holdStage('write');
+    if (pipelineConfig().v3Optimizations && !writeHold) {
+      return { status: 'unavailable', reply: EMPTY_REPLY, verses, crisis, language, calls, debug };
+    }
+    logPipelineMetric('llm_call_started', { stage: 'write', sessionId: ctx?.sessionId });
     calls += 1;
-    reply = parseReply(await writeReply(message, history, situation, verses, crisis, baseNote, live?.onText, profile, memories));
+    reply = parseReply(
+      await bindReservation(writeHold, () =>
+        writeReply(message, history, situation, verses, crisis, baseNote, live?.onText, profile, memories, signal),
+      ),
+    );
+    logPipelineMetric('llm_call_completed', { stage: 'write', sessionId: ctx?.sessionId });
     if (!reply || live?.gate.leaked || replyLeaks(reply, language, sanskrit)) {
       if (live?.gate.emitted) emit?.({ type: 'reset' });
+      throwIfAborted(signal, 'before_write_retry');
       calls += 1;
       const note = [baseNote, reply ? RETRY_GUIDANCE_LEAK : RETRY_NOT_JSON].filter(Boolean).join('\n\n');
-      reply = parseReply(await writeReply(message, history, situation, verses, crisis, note, undefined, profile, memories));
+      reply = parseReply(
+        await writeReply(message, history, situation, verses, crisis, note, undefined, profile, memories, signal),
+      );
     }
   } catch (error) {
+    if (isAbortError(error)) throw error;
+    const providerReason = llmFailureReason(error);
+    if (providerReason) {
+      logProviderFailure('write', providerReason);
+      if (live?.gate.emitted) emit?.({ type: 'reset' });
+      debug.reason = providerReason;
+      return { status: 'unavailable', reply: EMPTY_REPLY, verses, crisis, language, calls, debug };
+    }
     console.info(JSON.stringify({ event: 'write_failed', detail: safeErrorMessage(error) }));
     reply = null;
   }
@@ -366,5 +506,7 @@ export async function respond(
   if (verses.length === 0) reply = { ...reply, connection: '' };
   reply = { ...reply, acknowledge: tidyOpener(stripEchoedInput(reply.acknowledge, message, replyLanguage)) };
 
+  logPipelineStage('write', 'completed', ctx);
+  logPipelineMetric('turn_llm_call_count', { calls, sessionId: ctx?.sessionId, clientGenerationId: ctx?.clientGenerationId });
   return { status, reply, verses, crisis, language: replyLanguage, calls, debug };
 }

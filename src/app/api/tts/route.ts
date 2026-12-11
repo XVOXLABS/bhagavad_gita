@@ -50,12 +50,44 @@ export async function GET(request: Request): Promise<Response> {
   if (!limits.tts(clientKey(request))) return fail(429, 'rate_limited');
 
   try {
-    const audio = await streamSpeech(speech, undefined, undefined, format);
+    const started = Date.now();
+    const audio = await streamSpeech(speech, undefined, undefined, format, request.signal);
+    console.info(
+      JSON.stringify({
+        event: 'tts_upstream_ready',
+        ms: Date.now() - started,
+        chars: speech.length,
+        language,
+        format,
+        greeting,
+      }),
+    );
+    let firstByte = false;
+    const timed = audio.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          if (!firstByte && chunk.byteLength > 0) {
+            firstByte = true;
+            console.info(
+              JSON.stringify({
+                event: 'tts_first_byte',
+                ms: Date.now() - started,
+                chars: speech.length,
+                language,
+                format,
+              }),
+            );
+          }
+          controller.enqueue(chunk);
+        },
+      }),
+    );
     console.info(JSON.stringify({ event: 'tts', chars: speech.length, language, format, greeting }));
-    return new Response(audio, {
+    return new Response(timed, {
       headers: {
         'Content-Type': CONTENT_TYPES[format],
         'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'X-Accel-Buffering': 'no',
       },
     });
   } catch (error) {

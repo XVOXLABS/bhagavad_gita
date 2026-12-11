@@ -72,6 +72,19 @@ export function personaInstructions(profile?: DevoteeProfile | null): string {
   return lines.length > 0 ? `Devotee Profile:\n${lines.join('\n')}` : '';
 }
 
+/** Short profile line for casual converse. Full persona text lives in CONVERSE_PROMPT. */
+export function compactPersonaNote(profile?: DevoteeProfile | null): string {
+  if (!profile) return '';
+  const bits: string[] = [];
+  const name = profile.preferredName?.trim();
+  if (name) bits.push(`Name: ${name}.`);
+  if (profile.persona === 'guru') bits.push('Tone: Guru, serene.');
+  else if (profile.persona === 'margadarshi') bits.push('Tone: Margadarshi, resolute.');
+  const context = profile.lifeContext?.trim();
+  if (context) bits.push(`Life: ${context.slice(0, 120)}`);
+  return bits.join(' ');
+}
+
 export const PROFILE_KEY = 'gita.profile';
 export const PROFILE_EVENT = 'gita-profile-changed';
 

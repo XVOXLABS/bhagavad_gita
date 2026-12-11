@@ -1,5 +1,6 @@
 import { type CorpusVerse, loadCorpus, verseKey } from './corpus';
 import { dot, loadVerseVectors, type VerseVectors } from './embed';
+import { pipelineConfig } from './pipeline-config';
 import { themeLabel, themesFromText, type ThemeId } from './themes';
 
 /** Groq on-demand tier rejects requests far above ~8k input tokens. */
@@ -66,6 +67,8 @@ export type ShortlistInput = {
   pinnedRefs?: string[];
   /** Injected in tests; defaults to verse-embeddings.json. */
   vectors?: VerseVectors | null;
+  /** Override adaptive sizing (tests). */
+  maxVerses?: number;
 };
 
 export type ScoredVerse = { ref: string; score: number };
@@ -167,10 +170,21 @@ function formatBlock(verse: CorpusVerse): string {
   return lines.join('\n');
 }
 
+export function shortlistTargetSize(ranked: ScoredVerse[]): number {
+  const cfg = pipelineConfig();
+  if (!cfg.v3Optimizations) return cfg.shortlistFull;
+  if (ranked.length < 2) return cfg.shortlistMedium;
+  const gap = ranked[0]!.score - ranked[1]!.score;
+  if (ranked[0]!.score >= 0.68 && gap >= 0.06) return cfg.shortlistCompact;
+  if (ranked[0]!.score >= 0.52) return cfg.shortlistMedium;
+  return cfg.shortlistFull;
+}
+
 /** Picks the verses the model may choose from. Earlier citations are kept so follow-ups can stay on them. */
 export function buildShortlist(input: ShortlistInput): Shortlist {
   const corpus = loadCorpus();
   const { ranked, terms, mode } = rankVerses(input);
+  const limit = input.maxVerses ?? shortlistTargetSize(ranked);
   const chosen: CorpusVerse[] = [];
   const seen = new Set<string>();
 
@@ -182,7 +196,7 @@ export function buildShortlist(input: ShortlistInput): Shortlist {
     }
   }
   for (const { ref } of ranked) {
-    if (chosen.length >= SHORTLIST_SIZE) break;
+    if (chosen.length >= limit) break;
     if (seen.has(ref)) continue;
     const verse = corpus.verses.get(ref);
     if (!verse) continue;

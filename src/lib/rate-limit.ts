@@ -26,13 +26,15 @@ export function clientKey(request: Request): string {
   return forwarded || request.headers.get('x-real-ip') || 'local';
 }
 
-const globalLimits = globalThis as unknown as { __gitaLimits?: Record<string, ReturnType<typeof createLimiter>> };
-globalLimits.__gitaLimits ??= {
-  tts: createLimiter(30, 10 * 60_000),
-  stt: createLimiter(20, 10 * 60_000),
+const globalLimits = globalThis as unknown as {
+  __gitaLimitsV2?: Record<string, ReturnType<typeof createLimiter>>;
+};
+globalLimits.__gitaLimitsV2 ??= {
+  tts: createLimiter(180, 10 * 60_000),
+  stt: createLimiter(120, 10 * 60_000),
+  avatar: createLimiter(10, 10 * 60_000),
+  chat: createLimiter(90, 10 * 60_000),
+  sttToken: createLimiter(40, 10 * 60_000),
 };
 
-// Added after the first two, so a server that kept the old object across a reload still gets it.
-globalLimits.__gitaLimits.avatar ??= createLimiter(10, 10 * 60_000);
-
-export const limits = globalLimits.__gitaLimits;
+export const limits = globalLimits.__gitaLimitsV2;
