@@ -30,6 +30,18 @@ test('keyword fallback stays small and never sends Sanskrit', () => {
   assert.ok(shortlist.refs.length <= SHORTLIST_SIZE);
   assert.ok(shortlist.document.length < 80_000);
   assert.equal(shortlist.document.includes('Sanskrit:'), false);
+  assert.equal(shortlist.document.includes('Translation:'), false);
+  assert.ok(shortlist.document.includes('Meaning:') || shortlist.document.includes('Helps when:'));
+});
+
+test('compact select document drops translation but the full document can be restored', () => {
+  const input = { message: 'I feel too much stress in my work', vectors: null as null };
+  const compact = buildShortlist(input);
+  const full = buildShortlist({ ...input, includeTranslation: true });
+  assert.equal(compact.refs.join(','), full.refs.join(','));
+  assert.equal(compact.document.includes('Translation:'), false);
+  assert.ok(full.document.includes('Translation:'));
+  assert.ok(full.document.length > compact.document.length);
 });
 
 test('semantic search ranks the closest verse first', () => {

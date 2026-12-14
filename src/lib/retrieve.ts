@@ -69,6 +69,8 @@ export type ShortlistInput = {
   vectors?: VerseVectors | null;
   /** Override adaptive sizing (tests). */
   maxVerses?: number;
+  /** Test override. Production follows GITA_COMPACT_SELECT_DOC. */
+  includeTranslation?: boolean;
 };
 
 export type ScoredVerse = { ref: string; score: number };
@@ -158,7 +160,7 @@ export function rankVerses(input: ShortlistInput): { ranked: ScoredVerse[]; term
   return { ranked, terms, mode: semantic ? 'semantic' : 'keyword' };
 }
 
-function formatBlock(verse: CorpusVerse): string {
+function formatBlock(verse: CorpusVerse, includeTranslation: boolean): string {
   const lines = [verseKey(verse.chapter, verse.verse)];
   if (verse.summary) lines.push(`Meaning: ${verse.summary}`);
   const themes = verse.verseThemes.filter((theme) => theme !== 'narrative');
@@ -166,7 +168,7 @@ function formatBlock(verse: CorpusVerse): string {
   if (verse.situations.length > 0) lines.push(`Helps when: ${verse.situations.join('; ')}`);
   if (verse.notFor.length > 0) lines.push(`Not for: ${verse.notFor.join('; ')}`);
   if (!verse.teaching) lines.push('Note: Arjuna voicing his struggle, not a teaching.');
-  if (verse.englishTranslation) lines.push(`Translation: ${verse.englishTranslation}`);
+  if (includeTranslation && verse.englishTranslation) lines.push(`Translation: ${verse.englishTranslation}`);
   return lines.join('\n');
 }
 
@@ -204,10 +206,11 @@ export function buildShortlist(input: ShortlistInput): Shortlist {
     seen.add(ref);
   }
 
+  const includeTranslation = input.includeTranslation ?? !pipelineConfig().compactSelectDocument;
   return {
     refs: chosen.map((verse) => verseKey(verse.chapter, verse.verse)),
     terms,
     mode,
-    document: chosen.map(formatBlock).join('\n---\n'),
+    document: chosen.map((verse) => formatBlock(verse, includeTranslation)).join('\n---\n'),
   };
 }

@@ -29,6 +29,11 @@ export type PipelineConfig = {
   memoryExtractionEnabled: boolean;
   /** Optional speculative embedding before situation classification; disabled by default during stabilization. */
   speculativeEmbedEnabled: boolean;
+  /**
+   * Select prompt uses meaning, themes, helps-when, and not-for only.
+   * The English translation stays on the write call, which is what Krishna speaks from.
+   */
+  compactSelectDocument: boolean;
 };
 
 export function pipelineConfig(env: Record<string, string | undefined> = process.env): PipelineConfig {
@@ -47,6 +52,7 @@ export function pipelineConfig(env: Record<string, string | undefined> = process
     skipSelectVariationRetry: flag(env.GITA_SKIP_SELECT_VARIATION, true),
     memoryExtractionEnabled: flag(env.GITA_MEMORY_EXTRACTION, false),
     speculativeEmbedEnabled: flag(env.GITA_SPECULATIVE_EMBED, false),
+    compactSelectDocument: flag(env.GITA_COMPACT_SELECT_DOC, true),
   };
 }
 
