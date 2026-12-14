@@ -21,6 +21,13 @@ test('genuine continuation requires meaningful new words', () => {
   assert.equal(isValidContinuation('hello', 'I am worried about my job'), false);
 });
 
+test('Tamil and Hindi add-ons do not require English word spacing', () => {
+  assert.equal(isValidContinuation('வேலை', 'கிருஷ்ணா எனக்கு ஒரு doubt இருக்கு'), true);
+  assert.equal(isValidContinuation('பதற்றம் அதிகமா இருக்கு', 'கிருஷ்ணா'), true);
+  assert.equal(isValidContinuation('नौकरी', 'कृष्णा मुझे बात करनी है'), true);
+  assert.equal(isValidContinuation('ம்', 'கிருஷ்ணா'), false);
+});
+
 test('duplicate continuation is rejected', () => {
   const prior = 'Krishna I feel lost';
   assert.equal(isValidContinuation('Krishna I feel lost', prior), false);

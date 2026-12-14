@@ -8,7 +8,7 @@ import {
   VOICE_WATCHDOGS_MS,
   type ConversationState,
 } from '@/lib/conversation-machine';
-import { isValidContinuation } from '@/lib/talk-reliability';
+import { decideThinkingStitch } from '@/lib/thought-stitching';
 import { thoughtStitchingEnabled } from '@/lib/voice-config';
 import { avatarEngine } from './avatar/anam-engine';
 import {
@@ -16,7 +16,6 @@ import {
   nextVadState,
   pickVoice,
   startVad,
-  stitchThoughts,
   voiceForLanguage,
   VOICE_PITCH,
   VOICE_RATE,
@@ -598,6 +597,11 @@ export type ListenOptions = {
    * attach this callback instead of clearing the pre-roll and restarting.
    */
   reuseIfActive?: boolean;
+  /**
+   * Keep the 800ms ring buffer (speech during transcribing / thinking pause)
+   * instead of clearing it. Used for thought-stitch add-on listen.
+   */
+  keepPreRoll?: boolean;
 };
 
 export function micErrorMessage(error: DictationEnd['error']): string {
@@ -869,6 +873,8 @@ export type TalkModeOptions = {
   isChatPending?: () => boolean;
   /** Cancel in-flight work and replace with merged user text (only when thought stitching flag is on). */
   supersedeCorrection?: (mergedText: string, additionalText: string) => void;
+  /** User said wait/stop while Krishna is still generating. */
+  onStitchCancel?: () => void;
   onTurnStart?: (turnId: number) => void;
   onPlaybackCompleted?: (generationId: number) => void;
   onFailure?: (reason: string) => void;
@@ -925,6 +931,8 @@ export function useTalkMode(
   const lastSpeechRef = useRef<string>('');
   const lastThinkingSliceRef = useRef('');
   const inFlightTokenRef = useRef<number>(0);
+  const stitchSeqRef = useRef(0);
+  const stitchesUsedRef = useRef(0);
   const stitchingOn = thoughtStitchingEnabled();
 
   // 1. Listening Phase (authoritative turn capture)
@@ -953,14 +961,16 @@ export function useTalkMode(
         }
 
         lastSpeechRef.current = spoken;
+        stitchesUsedRef.current = 0;
         const myToken = ++inFlightTokenRef.current;
+        const seqAtSend = stitchSeqRef.current;
         dispatch({ type: 'transcript_ready', text: spoken, generationId: myToken });
 
         void sendRef.current(spoken, false).then((reply) => {
-          if (reply?.aborted || inFlightTokenRef.current !== myToken) return;
+          if (reply?.aborted || inFlightTokenRef.current !== myToken || stitchSeqRef.current !== seqAtSend) return;
 
           const finishSpeaking = () => {
-            if (inFlightTokenRef.current !== myToken) return;
+            if (inFlightTokenRef.current !== myToken || stitchSeqRef.current !== seqAtSend) return;
             optionsRef.current?.onPlaybackCompleted?.(myToken);
             dispatch({ type: 'speaking_completed', generationId: myToken });
           };
@@ -1048,12 +1058,20 @@ export function useTalkMode(
     }
   }, [lifecycle.state, lifecycle.turn, lifecycle.generationId, cancelListening, stopSpeaking]);
 
-  // 3. Optional Thinking-Phase Thought Stitching (DISABLED by default via feature flag)
+  // 3. Optional add-on listen during transcribing + thinking (flagged; default off).
+  // A second STT session must not start while the first utterance is still committing.
   useEffect(() => {
-    if (!stitchingOn || lifecycle.state !== 'thinking') return;
+    if (!stitchingOn) return;
+    if (lifecycle.state !== 'thinking' && lifecycle.state !== 'transcribing') return;
     const turn = lifecycle.turn;
     let cancelled = false;
     lastThinkingSliceRef.current = '';
+
+    if (lifecycle.state === 'transcribing') {
+      return () => {
+        cancelled = true;
+      };
+    }
 
     const timer = window.setTimeout(() => {
       if (cancelled || live.current.state !== 'thinking' || live.current.turn !== turn) return;
@@ -1066,45 +1084,43 @@ export function useTalkMode(
             if (cancelled || live.current.state !== 'thinking' || live.current.turn !== turn) return;
 
             const additional = text?.trim() ?? '';
-            if (!additional) {
-              if (
-                live.current.state === 'thinking' &&
-                live.current.turn === turn &&
-                error !== 'not-allowed' &&
-                error !== 'failed'
-              ) {
-                startListeningDuringThinking();
-              }
+            const decision = decideThinkingStitch({
+              additional,
+              prior: lastSpeechRef.current,
+              lastSlice: lastThinkingSliceRef.current,
+              stitchesUsed: stitchesUsedRef.current,
+              chatPending: Boolean(optionsRef.current?.isChatPending?.()),
+            });
+
+            if (decision.action === 'retry_listen') {
+              if (error !== 'not-allowed' && error !== 'failed') startListeningDuringThinking();
               return;
             }
 
-            if (additional === lastThinkingSliceRef.current) {
-              optionsRef.current?.onStitchRejected?.('duplicate_transcript', additional);
+            if (decision.action === 'reject') {
+              optionsRef.current?.onStitchRejected?.(decision.reason, additional);
               startListeningDuringThinking();
               return;
             }
+
+            if (decision.action === 'cancel') {
+              stitchSeqRef.current += 1;
+              inFlightTokenRef.current += 1;
+              stopSpeaking();
+              optionsRef.current?.onStitchCancel?.();
+              dispatch({ type: 'interrupt' });
+              return;
+            }
+
             lastThinkingSliceRef.current = additional;
-
-            if (!isValidContinuation(additional, lastSpeechRef.current)) {
-              optionsRef.current?.onStitchRejected?.('low_quality', additional);
-              startListeningDuringThinking();
-              return;
-            }
-
-            const merged = stitchThoughts(lastSpeechRef.current, additional);
-            lastSpeechRef.current = merged;
-
-            if (optionsRef.current?.isChatPending?.()) {
-              optionsRef.current?.supersedeCorrection?.(merged, additional);
-              optionsRef.current?.onStitchQueued?.(merged, additional);
-              startListeningDuringThinking();
-              return;
-            }
-
-            optionsRef.current?.onStitchRejected?.('no_pending_chat', additional);
+            lastSpeechRef.current = decision.merged;
+            stitchesUsedRef.current += 1;
+            stitchSeqRef.current += 1;
+            optionsRef.current?.supersedeCorrection?.(decision.merged, additional);
+            optionsRef.current?.onStitchQueued?.(decision.merged, additional);
             startListeningDuringThinking();
           },
-          { autoStop: true, reuseIfActive: false },
+          { autoStop: true, reuseIfActive: false, keepPreRoll: true },
         );
       }
 

@@ -1175,6 +1175,19 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
           void sendMessage(merged, true, 'talk');
         }
       : undefined,
+    onStitchCancel: thoughtStitchingEnabled()
+      ? () => {
+          logConversationMetric('stitch_rejected', {
+            sessionId,
+            turnId: talkTurnRef.current,
+            generationId: pendingChatGenRef.current ?? undefined,
+            reason: 'user_cancel',
+          });
+          cancelVoiceGeneration('explicit_stop');
+          stopKrishnaSpeaking();
+          setIsStitching(false);
+        }
+      : undefined,
     onStitchQueued: thoughtStitchingEnabled()
       ? () => {
           setIsStitching(true);
@@ -1401,6 +1414,11 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
       return;
     }
 
+    if (thoughtStitchingEnabled() && talk.lifecycle.state === 'thinking') {
+      handleStopVoice();
+      return;
+    }
+
     if (talk.lifecycle.state === 'listening' || talk.lifecycle.state === 'transcribing') {
       talk.interrupt();
     } else {
@@ -1439,10 +1457,17 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
   const lastCrisis = lastAssistant?.crisis;
   const currentMode = talk.state.mode;
   const lifecycleState = talk.lifecycle.state;
+  const thinkingListen =
+    thoughtStitchingEnabled() && (lifecycleState === 'thinking' || lifecycleState === 'transcribing');
   const isHearingUser =
-    lifecycleState === 'listening' && (dictation.level > 0.22 || Boolean(dictation.hasSpeech?.()));
+    (lifecycleState === 'listening' || thinkingListen) &&
+    (dictation.level > 0.22 || Boolean(dictation.hasSpeech?.()));
   const liveTranscript =
-    !draft.trim() && (lifecycleState === 'listening' || lifecycleState === 'transcribing' || dictation.transcribing)
+    !draft.trim() &&
+    (lifecycleState === 'listening' ||
+      lifecycleState === 'transcribing' ||
+      dictation.transcribing ||
+      thinkingListen)
       ? dictation.interim
       : '';
   const composerValue = liveTranscript || draft;
@@ -1451,12 +1476,16 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
     statusText = 'Krishna is present with you';
   } else if (lifecycleState === 'error') {
     statusText = talk.lifecycle.errorNote || 'Something went wrong · Tap mic to continue';
+  } else if (thoughtStitchingEnabled() && isStitching) {
+    statusText = 'Connecting your thought…';
+  } else if (thinkingListen) {
+    statusText = isHearingUser
+      ? 'Krishna is thinking… keep speaking if you need to add more'
+      : 'Krishna is thinking… you can still add more';
   } else if (lifecycleState === 'transcribing' || dictation.transcribing) {
     statusText = 'Transcribing your words…';
   } else if (lifecycleState === 'listening') {
     statusText = isHearingUser ? 'Krishna hears you…' : 'Speak now · Krishna is listening';
-  } else if (thoughtStitchingEnabled() && isStitching) {
-    statusText = 'Connecting your thought…';
   } else if (lifecycleState === 'thinking' || pending === 'send') {
     statusText = 'Krishna is thinking…';
   } else if (lifecycleState === 'speaking' || voice.speakingId) {
@@ -1555,7 +1584,7 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
           </button>
         ) : (
           <div className="sanctuary-status-pill" role="status">
-            {currentMode === 'listening' && !dictation.transcribing ? (
+            {(currentMode === 'listening' || thinkingListen) && !dictation.transcribing ? (
               <span className={`voice-bars ${dictation.level > 0.18 ? 'voice-bars-active' : ''}`} aria-hidden="true">
                 {[0.55, 1.0, 0.75, 0.45].map((mult, idx) => (
                   <span
@@ -1623,14 +1652,14 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
           {/* Integrated Mic Button on the Left */}
           <button
             type="button"
-            className={`bar-mic-btn ${currentMode === 'listening'
+            className={`bar-mic-btn ${currentMode === 'listening' || thinkingListen
               ? 'bar-mic-listening'
               : currentMode === 'speaking' || Boolean(voice.speakingId)
                 ? 'bar-mic-speaking'
                 : ''
               }`}
             style={
-              currentMode === 'listening' && dictation.level > 0.08
+              (currentMode === 'listening' || thinkingListen) && dictation.level > 0.08
                 ? {
                     boxShadow: `0 0 ${Math.round(16 + dictation.level * 22)}px ${Math.round(dictation.level * 8)}px rgba(79, 193, 187, ${Math.min(0.95, 0.45 + dictation.level * 0.5)})`,
                   }
@@ -1640,15 +1669,17 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
             title={
               currentMode === 'listening'
                 ? 'Pause listening'
-                : currentMode === 'speaking' || Boolean(voice.speakingId)
-                  ? 'Tap to interrupt Krishna & speak'
-                  : 'Speak aloud to Krishna'
+                : thinkingListen
+                  ? 'Still listening · tap to cancel Krishna’s reply'
+                  : currentMode === 'speaking' || Boolean(voice.speakingId)
+                    ? 'Tap to interrupt Krishna & speak'
+                    : 'Speak aloud to Krishna'
             }
             aria-label="Voice input"
           >
             {currentMode === 'speaking' || Boolean(voice.speakingId) ? (
               <span className="bar-interrupt-icon" title="Tap to interrupt">⏹</span>
-            ) : currentMode === 'thinking' ? (
+            ) : currentMode === 'thinking' && !thinkingListen ? (
               <div className="sanctuary-spin-loader-sm" />
             ) : (
               <MicIcon className="bar-icon" />
@@ -1661,15 +1692,17 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
             rows={1}
             className={`bar-textarea${liveTranscript ? ' bar-textarea-live' : ''}`}
             placeholder={
-              dictation.transcribing
-                ? 'Krishna heard you…'
-                : currentMode === 'listening'
-                  ? isHearingUser
-                    ? 'Krishna hears you…'
-                    : 'Speak now · Krishna is listening…'
-                  : currentMode === 'thinking' || pending === 'send'
-                    ? 'Krishna is thinking…'
-                    : 'Share what is on your heart with Krishna…'
+              thinkingListen
+                ? 'You can still add more…'
+                : dictation.transcribing
+                  ? 'Krishna heard you…'
+                  : currentMode === 'listening'
+                    ? isHearingUser
+                      ? 'Krishna hears you…'
+                      : 'Speak now · Krishna is listening…'
+                    : currentMode === 'thinking' || pending === 'send'
+                      ? 'Krishna is thinking…'
+                      : 'Share what is on your heart with Krishna…'
             }
             value={composerValue}
             maxLength={2000}

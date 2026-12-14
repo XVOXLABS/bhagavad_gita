@@ -17,8 +17,8 @@ export function voiceDebugEnabled(): boolean {
 }
 
 /**
- * Automatic thinking-phase thought stitching is disabled by default for voice reliability.
- * Opt in only via NEXT_PUBLIC_GITA_THOUGHT_STITCHING=true.
+ * Speak-while-thinking. Off by default. Enable NEXT_PUBLIC_GITA_THOUGHT_STITCHING=true
+ * in staging first: extra speech during thinking is merged (max 2/turn) or wait/stop cancels.
  */
 export function thoughtStitchingEnabled(): boolean {
   return process.env.NEXT_PUBLIC_GITA_THOUGHT_STITCHING === 'true';

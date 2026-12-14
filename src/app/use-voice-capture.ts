@@ -623,7 +623,7 @@ export function useVoiceCapture(
     return () => releaseEngine();
   }, [releaseEngine]);
 
-  const beginRecording = useCallback((reuseIfActive: boolean, autoStop: boolean) => {
+  const beginRecording = useCallback((reuseIfActive: boolean, autoStop: boolean, keepPreRoll = false) => {
     const engine = engineRef.current;
     if (!engine) return;
     autoStopRef.current = autoStop;
@@ -633,9 +633,14 @@ export function useVoiceCapture(
       setListening(true);
       return;
     }
-    engine.ring.clear();
-    utteranceRef.current = new UtteranceBuffer(engine.ring.sampleRate);
-    vadRef.current = startVad(nowMs());
+    if (!utteranceRef.current) utteranceRef.current = new UtteranceBuffer(engine.ring.sampleRate);
+    if (keepPreRoll) {
+      vadRef.current = beginInterruptUtterance(engine.ring, utteranceRef.current, nowMs());
+    } else {
+      engine.ring.clear();
+      utteranceRef.current = new UtteranceBuffer(engine.ring.sampleRate);
+      vadRef.current = startVad(nowMs());
+    }
     cancelledUtteranceRef.current = false;
     interruptHoldRef.current = false;
     finishingRef.current = false;
@@ -646,6 +651,10 @@ export function useVoiceCapture(
       sttClient().resetTranscript(nowMs());
       publishInterim('');
       void openStreaming();
+      if (keepPreRoll) {
+        const preRoll = engine.ring.snapshot();
+        if (preRoll.length > 0) sttClient().sendFrame(preRoll, engine.ring.sampleRate);
+      }
     }
     setListening(true);
   }, [openStreaming, sttClient, streamingOn]);
@@ -660,7 +669,7 @@ export function useVoiceCapture(
         onEnd({ text: '', error: acquired });
         return;
       }
-      beginRecording(reuseIfActive, autoStop);
+      beginRecording(reuseIfActive, autoStop, listenOptions.keepPreRoll === true);
       if (pendingSubmitRef.current) {
         pendingSubmitRef.current = false;
         finishUtterance();

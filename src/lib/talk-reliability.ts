@@ -1,14 +1,37 @@
 import { stitchThoughts } from './speech';
 
-const FILLER = new Set(['um', 'uh', 'hmm', 'ah', 'oh', 'mm', 'huh', 'eh']);
+const FILLER = new Set([
+  'um',
+  'uh',
+  'hmm',
+  'ah',
+  'oh',
+  'mm',
+  'huh',
+  'eh',
+  'ஆ',
+  'ம்',
+  'ம்ம்',
+  'ஹ்ம்',
+  'ஓ',
+  'अ',
+  'हम्म',
+]);
 
-/** Minimum extra words to treat STT output as a deliberate continuation, not noise. */
+const INDIC_SCRIPT = /[\u0B80-\u0BFF\u0900-\u097F]/u;
+
+/** Minimum extra speech to treat STT output as a deliberate continuation, not noise. */
 export function isValidContinuation(additional: string, prior: string): boolean {
   const extra = additional.trim();
-  if (extra.length < 4) return false;
-  const words = extra.split(/\s+/).filter(Boolean);
-  if (words.length < 2 && extra.length < 8) return false;
-  const normalized = extra.toLowerCase().replace(/[.,!?]/g, '');
+  if (!extra) return false;
+  if (INDIC_SCRIPT.test(extra)) {
+    if (extra.replace(/\s+/g, '').length < 3) return false;
+  } else {
+    if (extra.length < 4) return false;
+    const words = extra.split(/\s+/).filter(Boolean);
+    if (words.length < 2 && extra.length < 8) return false;
+  }
+  const normalized = extra.toLowerCase().replace(/[.,!?।॥]/gu, '').trim();
   if (FILLER.has(normalized)) return false;
   const priorTrim = prior.trim();
   const extraLower = extra.toLowerCase();
