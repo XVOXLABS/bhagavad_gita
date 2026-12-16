@@ -19,6 +19,10 @@ import {
   readMemories,
   writeMemories,
   mergeMemories,
+  markFollowUpAsked,
+  rememberFollowUps,
+  markThreadAsked,
+  applyFollowUps,
   MEMORIES_EVENT,
   memoryId,
 } from '@/lib/memory';
@@ -60,7 +64,7 @@ import {
 import { useAmbientSound } from '@/lib/ambient-sound';
 import { BARGE_IN_PREF_KEY } from './use-barge-in';
 import { useVoiceCapture } from './use-voice-capture';
-import { avatarEngine } from './avatar/anam-engine';
+import { avatarEngine } from './avatar/liveavatar-engine';
 import { KrishnaAvatar, useAvatarState } from './avatar/krishna-avatar';
 import {
   CloseIcon,
@@ -97,7 +101,8 @@ type StreamEvent =
   | { type: 'verses'; verses: DisplayVerse[]; crisis: Crisis; replyId?: string }
   | { type: 'delta'; field: keyof Reply; text: string; replyId?: string; chunkIndex?: number }
   | { type: 'reset' }
-  | { type: 'memories'; newMemories: { fact: string; category?: MemoryCategory; associatedVerse?: string }[] }
+  | { type: 'memories'; newMemories: { fact: string; category?: MemoryCategory; associatedVerse?: string; followUp?: boolean; sourceSessionId?: string }[] }
+  | { type: 'follow_up_asked'; id: string }
   | ({ type: 'done' } & ChatResponse);
 
 type ChatStatus = 'answered' | 'no_strong_match' | 'conversation' | 'unavailable';
@@ -111,7 +116,8 @@ type ChatResponse = {
   language?: string;
   replyId?: string;
   error?: string;
-  newMemories?: { fact: string; category?: MemoryCategory; associatedVerse?: string }[];
+  newMemories?: { fact: string; category?: MemoryCategory; associatedVerse?: string; followUp?: boolean; sourceSessionId?: string }[];
+  followUpAskedId?: string;
 };
 
 type UiMessage =
@@ -967,10 +973,17 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
             playbackGeneration: generationId,
           });
         }
+      } else if (event.type === 'follow_up_asked') {
+        if (!generationControllerRef.current.isCurrent(generationId) || !event.id) return;
+        markThreadAsked(event.id);
+        const next = markFollowUpAsked(applyFollowUps(readMemories()), event.id);
+        writeMemories(next);
+        setMemories(next);
       } else if (event.type === 'memories') {
         if (!generationControllerRef.current.isCurrent(generationId)) return;
         if (event.newMemories && event.newMemories.length > 0) {
-          const merged = mergeMemories(readMemories(), event.newMemories as CompanionMemory[]);
+          rememberFollowUps(event.newMemories);
+          const merged = applyFollowUps(mergeMemories(readMemories(), event.newMemories as CompanionMemory[]));
           writeMemories(merged);
           setMemories(merged);
           const snippet = event.newMemories[0].fact.slice(0, 45);
@@ -997,7 +1010,7 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
           message,
           stream: true,
           profile,
-          memories,
+          memories: applyFollowUps(readMemories()),
           generationId,
           playbackAck: playbackAckRef.current ?? undefined,
         }),
@@ -1045,8 +1058,16 @@ export function SanctuaryScreen({ daily }: { daily: DisplayVerse | null }) {
         return { speak: '', pause: true, aborted: true };
       }
 
+      if (data?.followUpAskedId && generationControllerRef.current.isCurrent(generationId)) {
+        markThreadAsked(data.followUpAskedId);
+        const next = markFollowUpAsked(applyFollowUps(readMemories()), data.followUpAskedId);
+        writeMemories(next);
+        setMemories(next);
+      }
+
       if (data?.newMemories && data.newMemories.length > 0 && generationControllerRef.current.isCurrent(generationId)) {
-        const merged = mergeMemories(readMemories(), data.newMemories);
+        rememberFollowUps(data.newMemories);
+        const merged = applyFollowUps(mergeMemories(readMemories(), data.newMemories));
         writeMemories(merged);
         setMemories(merged);
         const snippet = data.newMemories[0].fact.slice(0, 45);

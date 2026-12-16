@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { DisplayVerse } from '@/lib/corpus';
 import { KRISHNA_GREETING } from '@/lib/greeting';
 import { speakableText } from '@/lib/speech';
-import { avatarEngine } from './avatar/anam-engine';
+import { avatarEngine } from './avatar/liveavatar-engine';
 import { KrishnaAvatar, useAvatarState } from './avatar/krishna-avatar';
 import {
   CloseIcon,
@@ -654,7 +654,7 @@ export function ChatScreen({ daily, withToday = false }: { daily: DisplayVerse |
             <p className="sheet-foot">
               {naturalVoice || recorder.supported
                 ? avatarOn
-                  ? 'Your voice and Krishna’s replies are processed by ElevenLabs. Krishna’s video is rendered by Anam.'
+                  ? 'Your voice and Krishna’s replies are processed by ElevenLabs. Krishna’s video is rendered by HeyGen LiveAvatar.'
                   : 'Your voice and Krishna’s replies are processed by ElevenLabs.'
                 : 'Voices come from your device. In Chrome, speech is turned into text by Google.'}
             </p>

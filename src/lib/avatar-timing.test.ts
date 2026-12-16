@@ -3,9 +3,9 @@ import test from 'node:test';
 import { canSpeak, evenChunk, nextAvatarState, speechEndsAt, type AvatarState } from './avatar-timing';
 
 test('speech ends after the lead-in plus the audio length', () => {
-  assert.equal(speechEndsAt(1_000, 32_000), 1_000 + 800 + 1_000);
+  assert.equal(speechEndsAt(1_000, 48_000), 1_000 + 800 + 1_000);
   assert.equal(speechEndsAt(0, 0), 800);
-  assert.equal(speechEndsAt(0, 16_000), 1_300);
+  assert.equal(speechEndsAt(0, 24_000), 1_300);
 });
 
 test('odd bytes are carried so no 16-bit sample is split', () => {

@@ -2,7 +2,7 @@ import type { ChatResult } from './pipeline';
 import type { Intent } from './retrieve';
 
 const PERSONAL_PATTERN =
-  /\b(job|work|career|family|mother|father|parent|marry|marriage|anxious|depress|grief|loss|commit|remember|goal|exam|business|wife|husband|child|friend|betray|lonely|afraid|fear|duty|karma)\b/i;
+  /job|work|career|family|mother|father|parent|marry|marriage|anxious|depress|grief|loss|commit|remember|goal|exam|semester|business|wife|husband|child|friend|betray|lonely|afraid|fear|duty|karma|பரீட்சை|செமஸ்டர்|தேர்வு|கஷ்ட|பயம்|படிக்க/i;
 
 const REMEMBER_EXPLICIT = /\b(remember|don't forget|do not forget|keep in mind|note that)\b/i;
 

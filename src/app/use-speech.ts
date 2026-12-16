@@ -10,7 +10,7 @@ import {
 } from '@/lib/conversation-machine';
 import { decideThinkingStitch } from '@/lib/thought-stitching';
 import { thoughtStitchingEnabled } from '@/lib/voice-config';
-import { avatarEngine } from './avatar/anam-engine';
+import { avatarEngine } from './avatar/liveavatar-engine';
 import {
   chunkSentences,
   nextVadState,

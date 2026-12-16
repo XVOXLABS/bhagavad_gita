@@ -12,7 +12,7 @@ function fail(status: number, error: string): Response {
   return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
 }
 
-/** Starts one live face session. The browser gets a short-lived token, never the Anam key. */
+/** Starts one live face session. The browser gets a short-lived token, never the LiveAvatar API key. */
 export async function POST(request: Request): Promise<Response> {
   const config = avatarConfig();
   if (!config.enabled || !elevenConfig().ttsEnabled) return fail(503, 'disabled');

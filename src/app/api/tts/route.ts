@@ -7,7 +7,7 @@ import { findReply, findReplyChunk } from '@/lib/session';
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
-const CONTENT_TYPES: Record<SpeechFormat, string> = { mp3: 'audio/mpeg', pcm: 'audio/L16; rate=16000; channels=1' };
+const CONTENT_TYPES: Record<SpeechFormat, string> = { mp3: 'audio/mpeg', pcm: 'audio/L16; rate=24000; channels=1' };
 
 function fail(status: number, error: string): Response {
   return Response.json({ error }, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -15,7 +15,7 @@ function fail(status: number, error: string): Response {
 
 /**
  * Speaks a reply the server already wrote, looked up by id, or the fixed greeting.
- * It never accepts text from the browser. `format=pcm` is raw 16 kHz audio for the talking avatar.
+ * It never accepts text from the browser. `format=pcm` is raw 24 kHz audio for LiveAvatar LITE.
  */
 export async function GET(request: Request): Promise<Response> {
   if (!elevenConfig().ttsEnabled) return fail(503, 'disabled');

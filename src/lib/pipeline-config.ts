@@ -25,7 +25,7 @@ export type PipelineConfig = {
   tpmSafetyRatio: number;
   historyCharBudget: number;
   skipSelectVariationRetry: boolean;
-  /** Optional post-turn memory extraction; disabled by default during voice stabilization. */
+  /** Saves a short fact after a personal talk, including one open thread for the next visit. */
   memoryExtractionEnabled: boolean;
   /** Optional speculative embedding before situation classification; disabled by default during stabilization. */
   speculativeEmbedEnabled: boolean;
@@ -50,7 +50,7 @@ export function pipelineConfig(env: Record<string, string | undefined> = process
     tpmSafetyRatio: Number(env.LLM_TPM_SAFETY_RATIO ?? env.GROQ_TPM_SAFETY_RATIO ?? '0.82'),
     historyCharBudget: positiveInt(env.GITA_HISTORY_CHAR_BUDGET, 2_400),
     skipSelectVariationRetry: flag(env.GITA_SKIP_SELECT_VARIATION, true),
-    memoryExtractionEnabled: flag(env.GITA_MEMORY_EXTRACTION, false),
+    memoryExtractionEnabled: flag(env.GITA_MEMORY_EXTRACTION, true),
     speculativeEmbedEnabled: flag(env.GITA_SPECULATIVE_EMBED, false),
     compactSelectDocument: flag(env.GITA_COMPACT_SELECT_DOC, true),
   };

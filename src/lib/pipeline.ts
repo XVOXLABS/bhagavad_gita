@@ -302,7 +302,7 @@ export async function respond(
       calls += 1;
       text = parseConversation(
         await bindReservation(converseHold, () =>
-          writeConversation(message, history, situation, live?.onText, profile, memories, signal),
+          writeConversation(message, history, situation, live?.onText, profile, memories, signal, ctx?.sessionId),
         ),
       );
     } catch (error) {
@@ -473,7 +473,7 @@ export async function respond(
     calls += 1;
     reply = parseReply(
       await bindReservation(writeHold, () =>
-        writeReply(message, history, situation, verses, crisis, baseNote, live?.onText, profile, memories, signal),
+        writeReply(message, history, situation, verses, crisis, baseNote, live?.onText, profile, memories, signal, ctx?.sessionId),
       ),
     );
     logPipelineMetric('llm_call_completed', { stage: 'write', sessionId: ctx?.sessionId });
@@ -483,7 +483,7 @@ export async function respond(
       calls += 1;
       const note = [baseNote, reply ? RETRY_GUIDANCE_LEAK : RETRY_NOT_JSON].filter(Boolean).join('\n\n');
       reply = parseReply(
-        await writeReply(message, history, situation, verses, crisis, note, undefined, profile, memories, signal),
+        await writeReply(message, history, situation, verses, crisis, note, undefined, profile, memories, signal, ctx?.sessionId),
       );
     }
   } catch (error) {

@@ -60,8 +60,8 @@ async function failure(response: Response): Promise<ElevenError> {
 
 export type SpeechFormat = 'mp3' | 'pcm';
 
-/** mp3 for the browser's own player; raw 16 kHz 16-bit mono PCM for the talking avatar. */
-export const OUTPUT_FORMATS: Record<SpeechFormat, string> = { mp3: 'mp3_44100_128', pcm: 'pcm_16000' };
+/** mp3 for the browser's own player; raw 24 kHz 16-bit mono PCM for HeyGen LiveAvatar LITE. */
+export const OUTPUT_FORMATS: Record<SpeechFormat, string> = { mp3: 'mp3_44100_128', pcm: 'pcm_24000' };
 
 /** Streams Krishna's words so playback can start before generation finishes. */
 export async function streamSpeech(

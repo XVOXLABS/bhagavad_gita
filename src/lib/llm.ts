@@ -4,7 +4,14 @@ import { redactEleven } from './elevenlabs';
 import { redactJina } from './embed';
 import { languageName } from './language';
 import { complete, completeStream, modelName, type LlmTurn } from './llm-provider';
-import { type CompanionMemory, formatMemoriesForPrompt, type MemoryCategory, MEMORY_CATEGORIES } from './memory';
+import {
+  type CompanionMemory,
+  formatFollowUpForPrompt,
+  formatMemoriesForPrompt,
+  selectOpenFollowUp,
+  type MemoryCategory,
+  MEMORY_CATEGORIES,
+} from './memory';
 import { type DevoteeProfile, compactPersonaNote, personaInstructions } from './profile';
 import {
   CONVERSE_PROMPT,
@@ -94,12 +101,15 @@ export function buildConverseUserContent(
   situation: Situation,
   profile?: DevoteeProfile | null,
   memories?: CompanionMemory[] | null,
+  sessionId?: string,
 ): string {
   const personaNote = compactPersonaNote(profile);
   const memoryNote = formatMemoriesForPrompt(memories, true);
   const contentParts = [`intent=${situation.intent} lang=${situation.replyLanguage}`];
   if (personaNote) contentParts.push(personaNote);
   if (memoryNote) contentParts.push(memoryNote);
+  const followUp = formatFollowUpForPrompt(selectOpenFollowUp(memories, sessionId));
+  if (followUp) contentParts.push(followUp);
   contentParts.push(message.slice(0, 600));
   return contentParts.join('\n');
 }
@@ -112,8 +122,9 @@ export async function writeConversation(
   profile?: DevoteeProfile | null,
   memories?: CompanionMemory[] | null,
   signal?: AbortSignal,
+  sessionId?: string,
 ): Promise<string> {
-  const content = buildConverseUserContent(message, situation, profile, memories);
+  const content = buildConverseUserContent(message, situation, profile, memories, sessionId);
   const turns: LlmTurn[] = [...recentHistory(history, 2), { role: 'user', content }];
   const options = { temperature: 0.5, maxTokens: stageMaxTokens(400, 320), signal };
   return onText
@@ -164,6 +175,7 @@ export async function writeReply(
   profile?: DevoteeProfile | null,
   memories?: CompanionMemory[] | null,
   signal?: AbortSignal,
+  sessionId?: string,
 ): Promise<string> {
   const personaNote = personaInstructions(profile);
   const memoryNote = formatMemoriesForPrompt(memories);
@@ -176,6 +188,8 @@ export async function writeReply(
   ];
   if (personaNote) parts.push(personaNote);
   if (memoryNote) parts.push(memoryNote);
+  const followUp = formatFollowUpForPrompt(selectOpenFollowUp(memories, sessionId));
+  if (followUp) parts.push(followUp);
   if (crisis) parts.push(CRISIS_NOTE);
   if (note) parts.push(note);
   parts.push(quoted(message));
@@ -196,7 +210,7 @@ export async function extractMemories(
   existingMemories: CompanionMemory[] = [],
   associatedVerse?: string,
   signal?: AbortSignal,
-): Promise<{ fact: string; category: MemoryCategory; associatedVerse?: string }[]> {
+): Promise<{ fact: string; category: MemoryCategory; associatedVerse?: string; followUp?: boolean }[]> {
   throwIfAborted(signal, 'extract_memory');
   const cleanMsg = message.trim();
   // Skip trivial messages, very short replies, or stock acknowledgments
@@ -221,18 +235,26 @@ export async function extractMemories(
       maxTokens: stageMaxTokens(300, 240),
       signal,
     });
-    const parsed = parseModelJson(raw) as { memories?: { fact?: string; category?: MemoryCategory }[] } | null;
+    const parsed = parseModelJson(raw) as {
+      memories?: { fact?: string; category?: MemoryCategory; followUp?: boolean }[];
+    } | null;
     if (!parsed || !Array.isArray(parsed.memories)) return [];
 
+    let followUsed = false;
     return parsed.memories
-      .filter((item): item is { fact: string; category: MemoryCategory } =>
+      .filter((item): item is { fact: string; category: MemoryCategory; followUp?: boolean } =>
         Boolean(item && typeof item.fact === 'string' && item.fact.trim().length >= 6),
       )
-      .map((item) => ({
-        fact: item.fact.trim(),
-        category: item.category && item.category in MEMORY_CATEGORIES ? item.category : 'struggle',
-        associatedVerse,
-      }));
+      .map((item) => {
+        const followUp = item.followUp === true && !followUsed;
+        if (followUp) followUsed = true;
+        return {
+          fact: item.fact.trim(),
+          category: item.category && item.category in MEMORY_CATEGORIES ? item.category : 'struggle',
+          associatedVerse,
+          followUp,
+        };
+      });
   } catch (error) {
     if (isAbortError(error)) throw error;
     console.info(JSON.stringify({ event: 'memory_extract_failed', detail: safeErrorMessage(error) }));

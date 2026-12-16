@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { AvatarState } from '@/lib/avatar-timing';
-import { avatarEngine } from './anam-engine';
+import { avatarEngine } from './liveavatar-engine';
 
 /** The live face's state, for showing the portrait while it connects or after it ends. */
 export function useAvatarState(): AvatarState {

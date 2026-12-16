@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { type DisplayVerse } from '@/lib/corpus';
 import { extractMemories, safeErrorMessage } from '@/lib/llm';
-import { type CompanionMemory, type MemoryCategory, MEMORY_CATEGORIES } from '@/lib/memory';
+import { type CompanionMemory, type MemoryCategory, MEMORY_CATEGORIES, selectOpenFollowUp } from '@/lib/memory';
 import { type DevoteeProfile } from '@/lib/profile';
 import { speakableText } from '@/lib/speech';
 import { respond, type ChatResult } from '@/lib/pipeline';
@@ -33,7 +33,8 @@ export type FinishedTurn = {
   crisis: { message: string; helplines: typeof HELPLINES } | null;
   usage: { calls: number };
   error?: string;
-  newMemories?: { fact: string; category: MemoryCategory; associatedVerse?: string }[];
+  newMemories?: { fact: string; category: MemoryCategory; associatedVerse?: string; followUp?: boolean; sourceSessionId?: string }[];
+  followUpAskedId?: string;
 };
 
 type ChatBody = {
@@ -72,6 +73,9 @@ function parseMemories(raw: unknown): CompanionMemory[] {
         createdAt: typeof obj.createdAt === 'number' ? obj.createdAt : Date.now(),
         associatedVerse: typeof obj.associatedVerse === 'string' ? obj.associatedVerse : undefined,
         active: obj.active !== false,
+        followUp: obj.followUp === true,
+        askedAt: typeof obj.askedAt === 'number' ? obj.askedAt : undefined,
+        sourceSessionId: typeof obj.sourceSessionId === 'string' ? obj.sourceSessionId.slice(0, 80) : undefined,
       };
     })
     .filter((m) => m.fact.length >= 3)
@@ -238,12 +242,19 @@ function streamReply(
           }),
         );
 
+        const offeredFollowUp = selectOpenFollowUp(memories, sessionId);
+        if (done.status !== 'unavailable' && offeredFollowUp && open.current && !request.signal.aborted) {
+          send({ type: 'follow_up_asked', id: offeredFollowUp.id });
+        }
+
         if (done.status !== 'unavailable' && !request.signal.aborted && pipelineConfig().memoryExtractionEnabled) {
           const eligible = shouldExtractMemories(message, result.debug.situation.intent, done.status);
           const budgetOk = canSpendTokens(estimateStageTokens('extract_memory'));
           if (eligible && budgetOk) {
             const verseKey = result.verses.length > 0 ? `${result.verses[0].chapter}.${result.verses[0].verse}` : undefined;
-            const newMemories = await extractMemories(message, done.guidance, memories, verseKey, request.signal);
+            const newMemories = (await extractMemories(message, done.guidance, memories, verseKey, request.signal)).map(
+              (item) => ({ ...item, sourceSessionId: sessionId }),
+            );
             if (newMemories.length > 0 && open.current && !request.signal.aborted) {
               send({ type: 'memories', newMemories });
             }
@@ -359,15 +370,21 @@ export async function POST(request: Request): Promise<Response> {
     }
     let done = finish(sessionId, message, result);
     if (done.status !== 'unavailable' && !request.signal.aborted) {
-      const eligible = shouldExtractMemories(message, result.debug.situation.intent, done.status);
-      if (eligible && canSpendTokens(estimateStageTokens('extract_memory'))) {
-        const verseKey = result.verses.length > 0 ? `${result.verses[0].chapter}.${result.verses[0].verse}` : undefined;
-        const newMemories = await extractMemories(message, done.guidance, memories, verseKey, request.signal);
-        if (newMemories.length > 0) {
-          done = { ...done, newMemories };
+      const offeredFollowUp = selectOpenFollowUp(memories, sessionId);
+      if (offeredFollowUp) done = { ...done, followUpAskedId: offeredFollowUp.id };
+      if (pipelineConfig().memoryExtractionEnabled) {
+        const eligible = shouldExtractMemories(message, result.debug.situation.intent, done.status);
+        if (eligible && canSpendTokens(estimateStageTokens('extract_memory'))) {
+          const verseKey = result.verses.length > 0 ? `${result.verses[0].chapter}.${result.verses[0].verse}` : undefined;
+          const newMemories = (await extractMemories(message, done.guidance, memories, verseKey, request.signal)).map(
+            (item) => ({ ...item, sourceSessionId: sessionId }),
+          );
+          if (newMemories.length > 0) {
+            done = { ...done, newMemories };
+          }
+        } else {
+          logPipelineMetric('memory_extraction_skipped', { sessionId, reason: eligible ? 'token_budget' : 'ineligible' });
         }
-      } else {
-        logPipelineMetric('memory_extraction_skipped', { sessionId, reason: eligible ? 'token_budget' : 'ineligible' });
       }
     }
     return json(done);

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatMemoriesForPrompt, mergeMemories, type CompanionMemory } from './memory';
+import {
+  formatFollowUpForPrompt,
+  formatMemoriesForPrompt,
+  markFollowUpAsked,
+  mergeMemories,
+  selectOpenFollowUp,
+  type CompanionMemory,
+} from './memory';
 
 test('formatMemoriesForPrompt formats active memories nicely', () => {
   const memories: CompanionMemory[] = [
@@ -39,6 +46,52 @@ test('formatMemoriesForPrompt returns empty string when no memories', () => {
   assert.equal(formatMemoriesForPrompt([]), '');
   assert.equal(formatMemoriesForPrompt(null), '');
   assert.equal(formatMemoriesForPrompt(undefined), '');
+});
+
+test('an open thread is asked once, and only on a later visit', () => {
+  const exam: CompanionMemory = {
+    id: 'exam',
+    fact: 'Semester exam tomorrow. Anxious and has not studied.',
+    category: 'struggle',
+    createdAt: 200,
+    active: true,
+    followUp: true,
+    sourceSessionId: 'yesterday',
+  };
+  const older: CompanionMemory = {
+    id: 'job',
+    fact: 'Afraid to quit a job.',
+    category: 'struggle',
+    createdAt: 100,
+    active: true,
+    followUp: true,
+    sourceSessionId: 'older',
+  };
+  assert.equal(selectOpenFollowUp([older, exam], 'yesterday')?.id, 'job');
+  assert.equal(selectOpenFollowUp([exam], 'yesterday'), null);
+  const note = formatFollowUpForPrompt(exam);
+  assert.match(note, /Ask once/);
+  assert.match(note, /Semester exam/);
+  assert.equal(formatMemoriesForPrompt([exam]), '');
+  const asked = markFollowUpAsked([exam], 'exam', 500);
+  assert.equal(asked[0]?.askedAt, 500);
+  assert.equal(selectOpenFollowUp(asked, 'today'), null);
+  assert.match(formatMemoriesForPrompt(asked), /Semester exam/);
+});
+
+test('mergeMemories keeps a follow-up from the talk that created it', () => {
+  const merged = mergeMemories([], [
+    {
+      fact: 'Semester exam tomorrow and feeling anxious',
+      category: 'struggle',
+      followUp: true,
+      sourceSessionId: 'talk-1',
+    },
+  ]);
+  assert.equal(merged[0]?.followUp, true);
+  assert.equal(merged[0]?.sourceSessionId, 'talk-1');
+  assert.equal(selectOpenFollowUp(merged, 'talk-1'), null);
+  assert.equal(selectOpenFollowUp(merged, 'talk-2')?.fact, 'Semester exam tomorrow and feeling anxious');
 });
 
 test('mergeMemories deduplicates and prepends new memories', () => {
